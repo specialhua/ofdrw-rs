@@ -42,13 +42,18 @@ jobs:
       - name: Summary
         if: always()
         run: cat target/baseline/report.md >> "$GITHUB_STEP_SUMMARY"
+      # 报告小，单独上传便于下载；对比图大，另放一个附件
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: baseline
+          name: baseline-report
           path: |
             target/baseline/report.md
             target/baseline/scores.tsv
-            target/baseline/diff
             target/baseline/java/java.tsv
             target/baseline/java.log
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: baseline-diff
+          path: target/baseline/diff
