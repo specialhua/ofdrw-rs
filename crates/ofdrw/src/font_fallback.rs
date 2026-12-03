@@ -120,7 +120,11 @@ const LATIN_MONO: &[&str] = &[
 
 impl Category {
     fn of(name: &str) -> Option<Self> {
-        let lower = name.to_lowercase();
+        let lower = name.trim().to_lowercase();
+        // 通用族名和本身已是列表的名称交给渲染器原样处理
+        if GENERIC.contains(&lower.as_str()) || lower.contains(',') {
+            return None;
+        }
         let has = |keys: &[&str]| keys.iter().any(|key| lower.contains(key));
         Some(if has(&["小标宋", "xiaobiaosong"]) {
             Self::XiaoBiaoSong
@@ -182,30 +186,27 @@ impl Category {
 
 /// CSS `font-family` 列表（未做 XML 转义）。
 ///
-/// `primary` 是首选字体（内嵌字体的内部名或 OFD 的字体名），`names` 是 OFD 声明的
-/// `FontName`、`FamilyName`，用来判断类别。认不出类别时保持原来的行为：首选字体后接无衬线字体。
+/// `primary` 是 OFD 的字体名，`names` 是 OFD 声明的
+/// `FontName`、`FamilyName`，用来判断类别。认不出类别时原样返回 `primary`。
 pub(crate) fn svg_font_family_list(primary: &str, names: &[&str]) -> String {
-    let category = names
+    let Some(category) = names
         .iter()
         .chain([&primary])
-        .find_map(|name| Category::of(name));
+        .find_map(|name| Category::of(name))
+    else {
+        // 认不出类别时保持原样
+        return primary.to_owned();
+    };
     let mut list: Vec<&str> = Vec::new();
-    for name in [primary].into_iter().chain(names.iter().copied()) {
+    for name in [primary]
+        .into_iter()
+        .chain(names.iter().copied())
+        .chain(category.chain())
+    {
         let name = name.trim();
         if !name.is_empty() && !list.contains(&name) {
             list.push(name);
         }
-    }
-    match category {
-        Some(category) => {
-            for name in category.chain() {
-                if !list.contains(&name) {
-                    list.push(name);
-                }
-            }
-        }
-        None if !list.contains(&"sans-serif") => list.push("sans-serif"),
-        None => {}
     }
     list.iter()
         .map(|name| css_family(name))
@@ -213,11 +214,10 @@ pub(crate) fn svg_font_family_list(primary: &str, names: &[&str]) -> String {
         .join(", ")
 }
 
+const GENERIC: &[&str] = &["serif", "sans-serif", "monospace", "cursive", "fantasy"];
+
 fn css_family(name: &str) -> String {
-    if matches!(
-        name,
-        "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy"
-    ) {
+    if GENERIC.contains(&name) {
         return name.to_owned();
     }
     // 名称放进单引号；名称里的引号和反斜杠用 CSS 转义
@@ -256,6 +256,8 @@ mod tests {
             assert_eq!(Category::of(name), Some(category), "{name}");
         }
         assert_eq!(Category::of("ofd-embedded-font-3"), None);
+        assert_eq!(Category::of("sans-serif"), None);
+        assert_eq!(Category::of("serif"), None);
     }
 
     #[test]
@@ -280,8 +282,12 @@ mod tests {
 
     #[test]
     fn unknown_names_keep_previous_behaviour() {
-        assert_eq!(svg_font_family_list("Foo", &["Foo"]), "'Foo', sans-serif");
+        assert_eq!(svg_font_family_list("Local", &["Local"]), "Local");
         assert_eq!(svg_font_family_list("sans-serif", &[]), "sans-serif");
+        assert_eq!(
+            svg_font_family_list("serif, fallback", &[]),
+            "serif, fallback"
+        );
     }
 
     #[test]

@@ -7326,6 +7326,22 @@ fn embedded_pdf_font(
     }))
 }
 
+/// PDF 字体的 `BaseFont`，去掉子集前缀（如 `ABCDEF+`）
+fn pdf_font_name(font: &lopdf::Dictionary) -> Option<String> {
+    let name = font.get(b"BaseFont").and_then(Object::as_name).ok()?;
+    let name = String::from_utf8_lossy(name);
+    let name = match name.split_once('+') {
+        Some((prefix, rest))
+            if prefix.len() == 6 && prefix.bytes().all(|b| b.is_ascii_uppercase()) =>
+        {
+            rest
+        }
+        _ => name.as_ref(),
+    };
+    let name: String = name.chars().filter(|ch| !ch.is_control()).collect();
+    (!name.trim().is_empty()).then_some(name)
+}
+
 fn finish_import_text(
     output: &mut OfdDocument,
     page: &PdfPageContext<'_>,
@@ -7402,6 +7418,14 @@ fn finish_import_text(
             simple_codes,
             vertical_positions.is_some() || state.replacement_mapping,
         )?;
+        // 没有可用的内嵌字体时按 PDF 里的字体名声明，阅读器据此挑选替代字体
+        let named_font = if embedded.is_none() {
+            pdf_font_name(font)
+                .map(|name| output.add_named_font(&name).map(|id| id.to_string()))
+                .transpose()?
+        } else {
+            None
+        };
         let glyphs = embedded.as_ref().and_then(|font| font.glyphs.as_deref());
         if glyphs.is_none() && text.chars().count() != positions.len() {
             return Err(OfdError::Invalid(
@@ -7555,7 +7579,11 @@ fn finish_import_text(
                 text,
                 boundary,
                 size,
-                embedded.as_ref().map(|font| font.id.as_str()),
+                embedded
+                    .as_ref()
+                    .map(|font| font.id.clone())
+                    .or(named_font)
+                    .as_deref(),
                 delta_x.as_deref(),
             )?
         };

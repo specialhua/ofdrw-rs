@@ -4045,6 +4045,7 @@ struct CreatedMedia {
 struct CreatedFont {
     id: usize,
     name: String,
+    /// 为空表示引用系统字体，不内嵌
     filename: String,
 }
 
@@ -18481,18 +18482,21 @@ impl OfdDocument {
                         && resource_id_key(&font.id) == resource_id_key(id)
                 })
             });
-            let family = font
-                .and_then(|font| {
-                    font.embedded_path.as_ref().and_then(|path| {
-                        resources
-                            .embedded_font_families
-                            .and_then(|families| families.get(path))
-                    })
+            let embedded_family = font.and_then(|font| {
+                font.embedded_path.as_ref().and_then(|path| {
+                    resources
+                        .embedded_font_families
+                        .and_then(|families| families.get(path))
                 })
-                .map(String::as_str)
-                .or_else(|| font.map(|font| font.font_name.as_str()))
-                .unwrap_or("sans-serif");
-            let family = &font_fallback::svg_font_family_list(family, &declared_font_names(font));
+            });
+            // 内嵌字体自带所需字形；只有引用系统字体时才列出替代字体
+            let family = &match embedded_family {
+                Some(family) => family.clone(),
+                None => font_fallback::svg_font_family_list(
+                    font.map_or("sans-serif", |font| font.font_name.as_str()),
+                    &declared_font_names(font),
+                ),
+            };
             let (fill, fill_opacity) = svg_effective_paint(
                 &paint_context,
                 object,
@@ -26199,6 +26203,71 @@ impl OfdDocument {
             ("Doc_0/Document.xml".into(), document),
         ])?;
         self.created_fonts = fonts;
+        self.next_id += 1;
+        Ok(id)
+    }
+
+    /// Declare a font by name without embedding it, for a newly created document.
+    ///
+    /// Readers substitute an installed font. A font already declared this way
+    /// with the same name is reused. Returns the resource identifier.
+    pub(crate) fn add_named_font(&mut self, name: &str) -> Result<usize, OfdError> {
+        if !self.newly_created {
+            return Err(OfdError::Invalid(
+                "add_named_font requires a newly created document".into(),
+            ));
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(OfdError::Invalid("font name is empty".into()));
+        }
+        if let Some(font) = self
+            .created_fonts
+            .iter()
+            .find(|font| font.filename.is_empty() && font.name == name)
+        {
+            return Ok(font.id);
+        }
+        let id = self.next_id;
+        let resource_path = "Doc_0/PublicRes.xml";
+        let resource_bytes = self.required_entry(resource_path)?;
+        let resource_source =
+            std::str::from_utf8(resource_bytes).map_err(|error| OfdError::Xml {
+                path: resource_path.into(),
+                message: error.to_string(),
+            })?;
+        let resources = parse_xml(resource_path, resource_bytes)?;
+        let fonts_node = resources
+            .root_element()
+            .children()
+            .find(|node| is_ofd_element(*node, "Fonts"))
+            .ok_or_else(|| OfdError::Invalid("new public resources have no Fonts".into()))?;
+        let tag = qualified_tag(resource_source, fonts_node)?;
+        let prefix = tag
+            .rsplit_once(':')
+            .map_or(String::new(), |(prefix, _)| format!("{prefix}:"));
+        let font = format!(
+            "<{prefix}Font ID=\"{id}\" FontName=\"{}\"/>",
+            escape_xml(name)
+        );
+        let updated_resources = insert_xml_child(resource_source, fonts_node, &font)?;
+        let document = self.created_document_xml(
+            &self.created_pages,
+            !self.created_attachments.is_empty(),
+            !self.created_media.is_empty(),
+            self.created_annotations,
+            id,
+            &self.created_bookmarks,
+        )?;
+        self.apply_entries(vec![
+            (resource_path.into(), updated_resources.into_bytes()),
+            ("Doc_0/Document.xml".into(), document),
+        ])?;
+        self.created_fonts.push(CreatedFont {
+            id,
+            name: name.to_owned(),
+            filename: String::new(),
+        });
         self.next_id += 1;
         Ok(id)
     }
@@ -37661,12 +37730,20 @@ fn append_created_media_xml(
 fn public_res_xml(fonts: &[CreatedFont]) -> Vec<u8> {
     let mut entries = "<ofd:Font ID=\"1\" FontName=\"SimSun\" FamilyName=\"SimSun\"/>".to_owned();
     for font in fonts {
-        entries.push_str(&format!(
-            "<ofd:Font ID=\"{}\" FontName=\"{}\"><ofd:FontFile>{}</ofd:FontFile></ofd:Font>",
-            font.id,
-            escape_xml(&font.name),
-            font.filename,
-        ));
+        if font.filename.is_empty() {
+            entries.push_str(&format!(
+                "<ofd:Font ID=\"{}\" FontName=\"{}\"/>",
+                font.id,
+                escape_xml(&font.name),
+            ));
+        } else {
+            entries.push_str(&format!(
+                "<ofd:Font ID=\"{}\" FontName=\"{}\"><ofd:FontFile>{}</ofd:FontFile></ofd:Font>",
+                font.id,
+                escape_xml(&font.name),
+                font.filename,
+            ));
+        }
     }
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ofd:Res xmlns:ofd=\"{OFD_NS}\" BaseLoc=\"Res\"><ofd:Fonts>{entries}</ofd:Fonts></ofd:Res>").into_bytes()
 }
