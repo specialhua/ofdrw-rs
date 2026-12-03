@@ -25,6 +25,7 @@ mod canvas_text;
 pub use canvas_text::{CanvasFont, CanvasTextAlign, CanvasTextAreaMetrics, CanvasTextMetrics};
 mod encryption;
 mod flow_container;
+mod font_fallback;
 pub use flow_container::{FixedContainer, FlowContainer, FlowContainerChild};
 mod flow_blocks;
 pub use flow_blocks::{FlowBlock, FlowDocumentStyle, FlowLayoutResult, FlowParagraphStyle};
@@ -18491,6 +18492,7 @@ impl OfdDocument {
                 .map(String::as_str)
                 .or_else(|| font.map(|font| font.font_name.as_str()))
                 .unwrap_or("sans-serif");
+            let family = &font_fallback::svg_font_family_list(family, &declared_font_names(font));
             let (fill, fill_opacity) = svg_effective_paint(
                 &paint_context,
                 object,
@@ -32605,6 +32607,7 @@ fn svg_clip_groups(
                     })
                     .map(|font| font.font_name.as_str())
                     .unwrap_or("sans-serif");
+                let family = &font_fallback::svg_font_family_list(family, &[]);
                 let h_scale = svg_number(shape.attribute("HScale"), 1.0)?;
                 if h_scale <= 0.0 {
                     return Err(OfdError::Invalid(
@@ -36517,6 +36520,15 @@ fn extension_markup(extension: &ExtensionInfo, data_paths: &[String], prefix: &s
         "<{prefix}Extension AppName=\"{}\"{attributes}{ref_id}>{children}</{prefix}Extension>",
         escape_xml(&extension.app_name)
     )
+}
+
+/// OFD 为字体声明的名称，用来挑选替代字体
+fn declared_font_names(font: Option<&FontInfo>) -> Vec<&str> {
+    font.map_or_else(Vec::new, |font| {
+        std::iter::once(font.font_name.as_str())
+            .chain(font.family_name.as_deref())
+            .collect()
+    })
 }
 
 fn escape_xml(text: &str) -> String {
