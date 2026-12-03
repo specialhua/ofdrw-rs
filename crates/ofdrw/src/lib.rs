@@ -3708,6 +3708,28 @@ pub struct ImageBorderInfo {
     pub color_xml: Option<String>,
 }
 
+/// Premultiplied pixmap to straight RGBA, matching what PNG encoding then decoding yields.
+pub(crate) fn straight_rgba(pixmap: &tiny_skia::Pixmap) -> image::RgbaImage {
+    let mut pixels = Vec::with_capacity(pixmap.data().len());
+    for pixel in pixmap.pixels() {
+        let color = pixel.demultiply();
+        pixels.extend_from_slice(&[color.red(), color.green(), color.blue(), color.alpha()]);
+    }
+    image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixels)
+        .expect("pixmap buffer matches its dimensions")
+}
+
+/// A rendered page as straight RGBA pixels, row by row from the top left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageRgba {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// `width * height * 4` bytes.
+    pub pixels: Vec<u8>,
+}
+
 /// Rendering choices shared by SVG, PNG, and PDF export.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RenderOptions {
@@ -17258,6 +17280,33 @@ impl OfdDocument {
         nested_seal_depth: usize,
         white_background: bool,
     ) -> Result<Vec<u8>, OfdError> {
+        self.page_pixmap(index, dpi, options, nested_seal_depth, white_background)?
+            .encode_png()
+            .map_err(|error| OfdError::Invalid(format!("cannot encode page PNG: {error}")))
+    }
+
+    /// Render a page to straight (not premultiplied) RGBA pixels on a white background.
+    ///
+    /// Produces the same image as [`Self::page_png`] without PNG encoding, which is
+    /// the larger part of the cost for pages with images. Viewers should prefer it.
+    pub fn page_rgba(&self, index: usize, dpi: f64) -> Result<PageRgba, OfdError> {
+        let pixmap = self.page_pixmap(index, dpi, RenderOptions::default(), 0, true)?;
+        let image = straight_rgba(&pixmap);
+        Ok(PageRgba {
+            width: image.width(),
+            height: image.height(),
+            pixels: image.into_raw(),
+        })
+    }
+
+    fn page_pixmap(
+        &self,
+        index: usize,
+        dpi: f64,
+        options: RenderOptions,
+        nested_seal_depth: usize,
+        white_background: bool,
+    ) -> Result<tiny_skia::Pixmap, OfdError> {
         if !dpi.is_finite() || !(1.0..=1200.0).contains(&dpi) {
             return Err(OfdError::Invalid(
                 "render DPI must be between 1 and 1200".into(),
@@ -17273,7 +17322,7 @@ impl OfdDocument {
         dpi: f64,
         svg: &str,
         white_background: bool,
-    ) -> Result<Vec<u8>, OfdError> {
+    ) -> Result<tiny_skia::Pixmap, OfdError> {
         let mut embedded_fonts = Vec::new();
         let mut input_bytes = svg.len();
         for font in self.fonts_for_page_sources(index)? {
@@ -17328,9 +17377,7 @@ impl OfdDocument {
             tiny_skia::Transform::identity(),
             &mut pixmap.as_mut(),
         );
-        pixmap
-            .encode_png()
-            .map_err(|error| OfdError::Invalid(format!("cannot encode page PNG: {error}")))
+        Ok(pixmap)
     }
 
     /// Export every page in document order to one vector PDF.

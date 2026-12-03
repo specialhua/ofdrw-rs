@@ -35307,3 +35307,15 @@ fn colored_shaped_text_commits_paint_and_glyph_mapping_together() {
     assert!(xml.contains("GlyphCount=\"1\""));
     assert_eq!(document.page_text(0).unwrap(), ["AfiB"]);
 }
+
+#[test]
+fn page_rgba_matches_decoded_page_png() {
+    let mut document = OfdDocument::new();
+    document.add_text_page("Hello 你好", 80.0, 40.0).unwrap();
+    let png = document.page_png(0, 96.0).unwrap();
+    let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+    let rgba = document.page_rgba(0, 96.0).unwrap();
+    assert_eq!((rgba.width, rgba.height), decoded.dimensions());
+    assert_eq!(rgba.pixels, decoded.into_raw());
+    assert!(document.page_rgba(0, 0.5).is_err());
+}

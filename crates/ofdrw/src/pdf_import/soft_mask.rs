@@ -237,9 +237,7 @@ impl Source {
         let rendered = output.render_page_svg(scratch, dpi, &knockout_svg(&svg)?, false)?;
         output.remove_page(scratch)?;
         output.remove_entry(&path)?;
-        let image = image::load_from_memory(&rendered)
-            .map_err(|_| invalid("cannot decode group raster"))?
-            .to_rgba8();
+        let image = crate::straight_rgba(&rendered);
         let alpha = image
             .pixels()
             .map(|p| {
@@ -330,9 +328,7 @@ impl Source {
             output.render_page_svg(page.index, dpi, &knockout_svg(&svg)?, false)
         })();
         output.set_entry(&path, original.clone())?;
-        let mut image = image::load_from_memory(&rendered?)
-            .map_err(|_| invalid("cannot decode painted raster"))?
-            .to_rgba8();
+        let mut image = crate::straight_rgba(&rendered?);
         if image.width() != mask.width || image.height() != mask.height {
             return Err(invalid("raster geometry mismatch"));
         }

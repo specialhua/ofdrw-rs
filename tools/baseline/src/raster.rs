@@ -18,8 +18,14 @@ pub struct Bitmap {
 
 impl Bitmap {
     pub fn from_png(bytes: &[u8]) -> Self {
-        let image = image::load_from_memory(bytes).expect("PNG 无效").into_rgba8();
-        Self { width: image.width() as usize, height: image.height() as usize, rgba: image.into_raw() }
+        let image = image::load_from_memory(bytes)
+            .expect("PNG 无效")
+            .into_rgba8();
+        Self {
+            width: image.width() as usize,
+            height: image.height() as usize,
+            rgba: image.into_raw(),
+        }
     }
 
     /// 超出图像的部分按白色处理
@@ -34,13 +40,24 @@ impl Bitmap {
     /// 差异像素百分比。两图左上角对齐。
     pub fn diff(&self, other: &Self) -> f64 {
         // 取整方式不同会差一个像素，不算尺寸差异
-        let size = |a: usize, b: usize| if a.abs_diff(b) <= 1 { a.min(b) } else { a.max(b) };
-        let (width, height) = (size(self.width, other.width), size(self.height, other.height));
+        let size = |a: usize, b: usize| {
+            if a.abs_diff(b) <= 1 {
+                a.min(b)
+            } else {
+                a.max(b)
+            }
+        };
+        let (width, height) = (
+            size(self.width, other.width),
+            size(self.height, other.height),
+        );
         let mut different = 0usize;
         for y in 0..height {
             for x in 0..width {
                 let (a, b) = (self.pixel(x, y), other.pixel(x, y));
-                different += usize::from((0..3).any(|channel| a[channel].abs_diff(b[channel]) > CHANNEL_THRESHOLD));
+                different += usize::from(
+                    (0..3).any(|channel| a[channel].abs_diff(b[channel]) > CHANNEL_THRESHOLD),
+                );
             }
         }
         100.0 * different as f64 / (width * height).max(1) as f64
@@ -70,7 +87,11 @@ impl Reference {
             &RenderCache::new(),
             settings(),
             &RenderSettings::default(),
-            &PixmapSettings { x_scale: 1.0, y_scale: 1.0, bg_color: WHITE },
+            &PixmapSettings {
+                x_scale: 1.0,
+                y_scale: 1.0,
+                bg_color: WHITE,
+            },
         );
         Some(Bitmap {
             width: pixmap.width().into(),
@@ -91,7 +112,9 @@ fn settings() -> &'static InterpreterSettings {
                 families: &[fontdb::Family::Name(family)],
                 ..Default::default()
             })?;
-            db.with_face_data(id, |data, index| (Arc::new(data.to_vec()) as FontData, index))
+            db.with_face_data(id, |data, index| {
+                (Arc::new(data.to_vec()) as FontData, index)
+            })
         };
         let serif = load("Noto Serif CJK SC").or_else(|| load("Songti SC"));
         let sans = load("Noto Sans CJK SC").or_else(|| load("Heiti SC"));
@@ -99,10 +122,17 @@ fn settings() -> &'static InterpreterSettings {
             font_resolver: Arc::new(move |query| match query {
                 FontQuery::Standard(font) => Some(font.get_font_data()),
                 FontQuery::Fallback(query) if query.character_collection.is_some() => {
-                    let name = format!("{:?}{:?}", query.post_script_name, query.font_name).to_lowercase();
-                    let wants_serif =
-                        query.is_serif || ["song", "simsun", "宋", "fang", "kai"].iter().any(|key| name.contains(key));
-                    if wants_serif { serif.clone().or(sans.clone()) } else { sans.clone().or(serif.clone()) }
+                    let name =
+                        format!("{:?}{:?}", query.post_script_name, query.font_name).to_lowercase();
+                    let wants_serif = query.is_serif
+                        || ["song", "simsun", "宋", "fang", "kai"]
+                            .iter()
+                            .any(|key| name.contains(key));
+                    if wants_serif {
+                        serif.clone().or(sans.clone())
+                    } else {
+                        sans.clone().or(serif.clone())
+                    }
                 }
                 FontQuery::Fallback(query) => Some(query.pick_standard_font().get_font_data()),
             }),
@@ -133,7 +163,11 @@ mod tests {
     use super::*;
 
     fn solid(width: usize, height: usize, value: u8) -> Bitmap {
-        Bitmap { width, height, rgba: vec![value; width * height * 4] }
+        Bitmap {
+            width,
+            height,
+            rgba: vec![value; width * height * 4],
+        }
     }
 
     #[test]

@@ -21,3 +21,13 @@ cargo run --release -- ../../target/baseline --only 发票
 分数与系统字体有关，**不要用其他机器的结果更新它**：改进或有意改变渲染后，从 CI 的 `baseline-report` 附件里取新的 `scores.tsv` 提交。
 
 Java OFDRW 找不到替代字体时会跳过文字，macOS 上生成的参考因此缺字，只适合比较同一台机器上改动前后的变化。
+
+## 出图计时
+
+`render-bench` 逐页计时，用来比较优化前后的速度，不做像素比较：
+
+```sh
+cargo run --release --bin render-bench -- 3 ../../target/baseline/samples/*.ofd
+```
+
+第一个参数是轮数（默认 3），每份文件最多算前 10 页，144 dpi。第一轮包含字体加载等一次性开销，之后几轮接近翻页速度。
