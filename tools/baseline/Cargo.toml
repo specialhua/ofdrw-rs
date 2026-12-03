@@ -1,0 +1,19 @@
+[package]
+name = "ofdrw-baseline"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Compares ofdrw-rs rendering with Java OFDRW and reader reference PDFs"
+
+# 独立于主 workspace，避免对比用的渲染器影响发布库的依赖
+[workspace]
+
+[dependencies]
+ofdrw = { path = "../../crates/ofdrw" }
+hayro = "0.9.0"
+fontdb = "0.24.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+debug = "line-tables-only"

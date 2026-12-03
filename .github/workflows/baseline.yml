@@ -1,0 +1,54 @@
+name: Baseline
+
+on:
+  push:
+    branches: ['**']
+    paths-ignore: ['docs/**', '**/*.md', 'bindings/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baseline-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    # 与目标平台相同的架构
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.96.0
+      # Java OFDRW 找不到替代字体会跳过文字，字体必须与 UOS 类似且固定
+      - name: Install fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk fonts-arphic-uming fonts-arphic-ukai fonts-liberation fonts-dejavu-core fontconfig
+          fc-list : family | sort -u
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare samples and Java references
+        run: tools/baseline/prepare.sh target/baseline
+      - name: Test the comparison tool
+        run: cargo test --release --locked --manifest-path tools/baseline/Cargo.toml
+      - name: Compare
+        run: |
+          cargo run --release --locked --manifest-path tools/baseline/Cargo.toml -- \
+            target/baseline --write target/baseline/scores.tsv --check tools/baseline/scores.tsv
+      - name: Summary
+        if: always()
+        run: cat target/baseline/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: baseline
+          path: |
+            target/baseline/report.md
+            target/baseline/scores.tsv
+            target/baseline/diff
+            target/baseline/java/java.tsv
+            target/baseline/java.log
