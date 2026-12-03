@@ -2,6 +2,7 @@
 name = "ofdrw-baseline"
 version = "0.0.0"
 edition = "2021"
+default-run = "ofdrw-baseline"
 license = "Apache-2.0"
 publish = false
 description = "Compares ofdrw-rs rendering with Java OFDRW and reader reference PDFs"
