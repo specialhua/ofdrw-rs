@@ -15,7 +15,7 @@ cargo run --release -- ../../target/baseline
 cargo run --release -- ../../target/baseline --only 发票
 ```
 
-结果在 `target/baseline/report.md`，`diff/`（CI 上为 `baseline-diff` 附件）里是每份样本差异最大一页的三联图（参考、直接出图、导出 PDF）。
+结果在 `target/baseline/report.md`，`diff/`（CI 上为 `baseline-diff` 附件）里是每份样本差异最大一页的三联图（参考、直接出图、导出 PDF），`worst.jpg` 把与 Java 差异最大的 8 份拼在一起。
 
 `scores.tsv` 是 CI（Ubuntu arm64，字体见 `baseline.yml`）上记录的分数，变差超过 0.1 个百分点时 CI 失败。
 分数与系统字体有关，**不要用其他机器的结果更新它**：改进或有意改变渲染后，从 CI 的 `baseline-report` 附件里取新的 `scores.tsv` 提交。

@@ -49,6 +49,7 @@ jobs:
           name: baseline-report
           path: |
             target/baseline/report.md
+            target/baseline/worst.jpg
             target/baseline/scores.tsv
             target/baseline/java/java.tsv
             target/baseline/java.log

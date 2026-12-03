@@ -86,6 +86,7 @@ fn main() {
     let outcomes: Vec<_> = samples.iter().map(|path| run(path, &data, &diff_dir)).collect();
     let java_ms = read_java_times(&data.join("java/java.tsv"));
     let report = report(&outcomes, &java_ms, warmup_ms);
+    worst_sheet(&outcomes, &diff_dir, &data.join("worst.jpg"));
     std::fs::write(data.join("report.md"), &report).unwrap();
     print!("{report}");
 
@@ -187,6 +188,31 @@ fn run(path: &Path, data: &Path, diff_dir: &Path) -> Outcome {
 }
 
 /// 各页差异的平均值。参考有这一页而结果没有时按 100% 计。
+/// 把 java_png 最差的几份样本的三联图缩小后拼成一张，供快速检查
+fn worst_sheet(outcomes: &[Outcome], diff_dir: &Path, target: &Path) {
+    const COUNT: usize = 8;
+    const WIDTH: u32 = 900;
+    let mut sorted: Vec<_> = outcomes.iter().filter(|out| out.score.java_png.is_some()).collect();
+    sorted.sort_by(|a, b| b.score.java_png.unwrap().total_cmp(&a.score.java_png.unwrap()));
+    let parts: Vec<_> = sorted
+        .iter()
+        .take(COUNT)
+        .filter_map(|out| image::open(diff_dir.join(format!("{}.java.png", out.name))).ok())
+        .map(|image| image.resize(WIDTH, WIDTH, image::imageops::FilterType::Triangle).into_rgb8())
+        .collect();
+    let height = parts.iter().map(|part| part.height() + 8).sum::<u32>();
+    if parts.is_empty() {
+        return;
+    }
+    let mut sheet = image::RgbImage::from_pixel(WIDTH, height, image::Rgb([0; 3]));
+    let mut top = 0;
+    for part in &parts {
+        image::imageops::replace(&mut sheet, part, 0, i64::from(top));
+        top += part.height() + 8;
+    }
+    sheet.save(target).expect("无法保存拼图");
+}
+
 fn average(expected: &[Option<Bitmap>], actual: &[Option<Bitmap>]) -> Option<f64> {
     let diffs: Vec<f64> = expected
         .iter()

@@ -13,7 +13,7 @@ description = "Compares ofdrw-rs rendering with Java OFDRW and reader reference 
 ofdrw = { path = "../../crates/ofdrw" }
 hayro = "0.9.0"
 fontdb = "0.24.0"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [profile.release]
 debug = "line-tables-only"
