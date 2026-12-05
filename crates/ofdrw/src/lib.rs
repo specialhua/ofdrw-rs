@@ -29,6 +29,7 @@ mod font_fallback;
 pub use flow_container::{FixedContainer, FlowContainer, FlowContainerChild};
 mod flow_blocks;
 pub use flow_blocks::{FlowBlock, FlowDocumentStyle, FlowLayoutResult, FlowParagraphStyle};
+mod page_rotate;
 mod pdf_annotation_appearance;
 mod pdf_calculator;
 mod pdf_export;
