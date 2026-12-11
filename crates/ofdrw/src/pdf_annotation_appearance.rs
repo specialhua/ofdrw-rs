@@ -50,6 +50,7 @@ fn svg(
         composite_units: &composites,
         draw_params: &params,
         colors: &colors,
+        media: None,
         embedded_font_families: None,
         prefer_image_substitution: options.prefer_image_substitution,
         pdf_semantics: true,

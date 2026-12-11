@@ -37,6 +37,8 @@ mod pdf_import;
 mod pdf_link_action;
 #[cfg(test)]
 mod raster_layer_tests;
+mod render_session;
+pub use render_session::{OfdRenderSession, RenderSessionStats, RenderTimings};
 mod rtl_semantics;
 mod text_box;
 pub use text_box::TextBox;
@@ -4112,6 +4114,8 @@ pub struct OfdDocument {
     next_id: usize,
 }
 
+type CachedMediaMap = HashMap<String, Result<(String, Option<String>), String>>;
+
 struct SvgRenderResources<'a> {
     document_index: usize,
     source_path: &'a str,
@@ -4119,6 +4123,7 @@ struct SvgRenderResources<'a> {
     composite_units: &'a HashMap<String, String>,
     draw_params: &'a HashMap<String, String>,
     colors: &'a ColorResources,
+    media: Option<&'a CachedMediaMap>,
     embedded_font_families: Option<&'a HashMap<String, String>>,
     prefer_image_substitution: bool,
     // PDF export uses the print path; public SVG/PNG keep logical text nodes.
@@ -4136,11 +4141,13 @@ struct SvgPaintContext<'a, 'b> {
     depth: usize,
 }
 
+#[derive(Clone)]
 struct ColorResources {
     spaces: HashMap<String, ColorSpace>,
     default_id: Option<String>,
 }
 
+#[derive(Clone)]
 struct ColorSpace {
     kind: ColorSpaceKind,
     bits: u32,
@@ -4148,6 +4155,7 @@ struct ColorSpace {
     profile: Option<ColorTransform>,
 }
 
+#[derive(Clone)]
 enum ColorTransform {
     Eight(Arc<Transform8BitExecutor>),
     Sixteen(Arc<Transform16BitExecutor>),
@@ -17009,6 +17017,7 @@ impl OfdDocument {
             composite_units: &page_composites,
             draw_params: &page_draw_params,
             colors: &page_colors,
+            media: None,
             embedded_font_families: font_families.as_ref(),
             prefer_image_substitution: options.prefer_image_substitution,
             pdf_semantics,
@@ -17031,6 +17040,7 @@ impl OfdDocument {
                 composite_units: &composite_units,
                 draw_params: &draw_params,
                 colors: &colors,
+                media: None,
                 embedded_font_families: font_families.as_ref(),
                 prefer_image_substitution: options.prefer_image_substitution,
                 pdf_semantics,
@@ -17325,16 +17335,33 @@ impl OfdDocument {
         white_background: bool,
     ) -> Result<tiny_skia::Pixmap, OfdError> {
         let mut embedded_fonts = Vec::new();
-        let mut input_bytes = svg.len();
         for font in self.fonts_for_page_sources(index)? {
             if let Some(path) = font.embedded_path {
-                let data = self.required_entry(&path)?;
-                input_bytes = input_bytes.saturating_add(data.len());
-                embedded_fonts.push(data);
+                embedded_fonts.push(self.required_entry(&path)?);
             }
         }
+        self.render_page_svg_with_fonts(dpi, svg, &embedded_fonts, white_background, None)
+    }
+
+    fn render_page_svg_with_fonts(
+        &self,
+        dpi: f64,
+        svg: &str,
+        embedded_fonts: &[&[u8]],
+        white_background: bool,
+        profile: Option<&Mutex<RenderTimings>>,
+    ) -> Result<tiny_skia::Pixmap, OfdError> {
+        let start = || profile.map(|_| std::time::Instant::now());
+        let elapsed = |t: Option<std::time::Instant>| t.map(|t| t.elapsed()).unwrap_or_default();
+        let mut clone_time = std::time::Duration::ZERO;
+        let mut load_time = std::time::Duration::ZERO;
+        let mut tree_time = std::time::Duration::ZERO;
+        let mut input_bytes = svg.len();
+        for data in embedded_fonts {
+            input_bytes = input_bytes.saturating_add(data.len());
+        }
         let key = (input_bytes <= RENDER_TREE_CACHE_INPUT_BYTES)
-            .then(|| render_tree_key(svg, dpi as f32, &embedded_fonts));
+            .then(|| render_tree_key(svg, dpi as f32, embedded_fonts));
         let (tree, cache_miss) = if let Some(cached) = key.and_then(cached_render_tree) {
             (cached, false)
         } else {
@@ -17343,17 +17370,26 @@ impl OfdDocument {
                 fontdb: system_fonts(),
                 ..usvg::Options::default()
             };
-            for data in &embedded_fonts {
-                options.fontdb_mut().load_font_data(data.to_vec());
+            if !embedded_fonts.is_empty() {
+                let t = start();
+                let db = options.fontdb_mut();
+                clone_time = elapsed(t);
+                let t = start();
+                for data in embedded_fonts {
+                    db.load_font_data(data.to_vec());
+                }
+                load_time = elapsed(t);
             }
             if !embedded_fonts.is_empty()
                 && SYSTEM_FONTS.get().is_some_and(|fonts| fonts.is_empty())
             {
                 set_fallback_font_family(options.fontdb_mut());
             }
+            let t = start();
             let tree = Arc::new(usvg::Tree::from_str(svg, &options).map_err(|error| {
                 OfdError::Invalid(format!("cannot parse rendered SVG: {error}"))
             })?);
+            tree_time = elapsed(t);
             (tree, true)
         };
         let size = tree.size().to_int_size();
@@ -17373,11 +17409,27 @@ impl OfdDocument {
         if white_background {
             pixmap.fill(tiny_skia::Color::WHITE);
         }
+        let t = start();
         resvg::render(
             &tree,
             tiny_skia::Transform::identity(),
             &mut pixmap.as_mut(),
         );
+        if let Some(profile) = profile {
+            let raster_time = elapsed(t);
+            let mut total = profile.lock().unwrap();
+            if key.is_none() {
+                total.bypasses += 1;
+            } else if cache_miss {
+                total.misses += 1;
+            } else {
+                total.hits += 1;
+            }
+            total.fontdb_clone += clone_time;
+            total.embedded_fonts += load_time;
+            total.parse_tree += tree_time;
+            total.rasterize += raster_time;
+        }
         Ok(pixmap)
     }
 
@@ -18370,6 +18422,21 @@ impl OfdDocument {
         pdf_export::finish(bytes)
     }
 
+    fn resolve_media_for_svg(
+        &self,
+        resources: &SvgRenderResources<'_>,
+        resource_id: &str,
+    ) -> Result<Option<(String, Option<String>)>, OfdError> {
+        if let Some(cached) = resources.media {
+            return match cached.get(&resource_id_key(resource_id)) {
+                Some(Ok(media)) => Ok(Some(media.clone())),
+                Some(Err(message)) => Err(OfdError::Invalid(message.clone())),
+                None => Ok(None),
+            };
+        }
+        self.media_resource_for_page(resources.source_path, resources.document_index, resource_id)
+    }
+
     fn render_svg_object(
         &self,
         object: Node<'_, '_>,
@@ -18395,13 +18462,9 @@ impl OfdDocument {
                 object
                     .attribute("Substitution")
                     .and_then(|alternative_id| {
-                        self.media_resource_for_page(
-                            resources.source_path,
-                            resources.document_index,
-                            alternative_id,
-                        )
-                        .ok()
-                        .flatten()
+                        self.resolve_media_for_svg(resources, alternative_id)
+                            .ok()
+                            .flatten()
                     })
                     .filter(|(path, format)| {
                         self.entry(path)
@@ -18415,12 +18478,7 @@ impl OfdDocument {
             if alternative.is_some() {
                 alternative
             } else {
-                let Some(resource) = self.media_resource_for_page(
-                    resources.source_path,
-                    resources.document_index,
-                    id,
-                )?
-                else {
+                let Some(resource) = self.resolve_media_for_svg(resources, id)? else {
                     return Ok(());
                 };
                 if self.entry(&resource.0)?.is_none() {
@@ -18766,13 +18824,9 @@ impl OfdDocument {
                     .find(|child| is_ofd_element(*child, "Substitution"))
                     .map(element_text)
                     .and_then(|id| {
-                        self.media_resource_for_page(
-                            resources.source_path,
-                            resources.document_index,
-                            id.trim(),
-                        )
-                        .ok()
-                        .flatten()
+                        self.resolve_media_for_svg(resources, id.trim())
+                            .ok()
+                            .flatten()
                     })
                     .and_then(|(path, format)| {
                         self.entry(&path)
@@ -18790,11 +18844,7 @@ impl OfdDocument {
                     .map(|child| -> Result<_, OfdError> {
                         let id = element_text(child);
                         let (path, format) = self
-                            .media_resource_for_page(
-                                resources.source_path,
-                                resources.document_index,
-                                &id,
-                            )?
+                            .resolve_media_for_svg(resources, &id)?
                             .ok_or_else(|| {
                                 OfdError::Invalid(format!(
                                     "composite thumbnail resource {id} is not defined"
@@ -18826,11 +18876,9 @@ impl OfdDocument {
             let bytes = self.required_entry(path)?;
             let (mut mime, mut image) = svg_image_data(bytes, format.as_deref())?;
             if let Some(mask_id) = object.attribute("ImageMask") {
-                if let Some((mask_path, mask_format)) = self.media_resource_for_page(
-                    resources.source_path,
-                    resources.document_index,
-                    mask_id,
-                )? {
+                if let Some((mask_path, mask_format)) =
+                    self.resolve_media_for_svg(resources, mask_id)?
+                {
                     if let Some(mask_bytes) = self.entry(&mask_path)? {
                         let mask = svg_image_data(mask_bytes, mask_format.as_deref())?.1;
                         if let Some(masked) = apply_image_mask(&image, &mask)? {
@@ -28766,135 +28814,144 @@ impl OfdDocument {
         }
         let mut spaces = HashMap::new();
         for resource_path in resource_paths {
-            if self.entry(&resource_path)?.is_none() {
-                continue;
-            }
-            let bytes = self.required_entry(&resource_path)?;
-            let parsed = parse_xml(&resource_path, bytes)?;
-            let mut ids = HashSet::new();
-            let base = parent_path(&resource_path);
-            let profile_base = parsed
-                .root_element()
-                .attribute("BaseLoc")
-                .map(|loc| resolve_resource_base(&base, loc))
-                .transpose()?
-                .unwrap_or(base);
-            for node in parsed
-                .descendants()
-                .filter(|node| is_ofd_descendant(*node, parsed.root_element(), "ColorSpace"))
-            {
-                let id = node.attribute("ID").ok_or_else(|| {
-                    OfdError::Invalid(format!("ColorSpace in {resource_path} has no ID"))
-                })?;
-                let key = resource_id_key(id);
-                if !ids.insert(key.clone()) {
-                    return Err(OfdError::Invalid(format!(
-                        "{resource_path} contains duplicate ColorSpace ID {id}"
-                    )));
-                }
-                if spaces.contains_key(&key) {
-                    continue;
-                }
-                let kind = match node.attribute("Type").unwrap_or("RGB") {
-                    value if value.eq_ignore_ascii_case("GRAY") => ColorSpaceKind::Gray,
-                    value if value.eq_ignore_ascii_case("RGB") => ColorSpaceKind::Rgb,
-                    value if value.eq_ignore_ascii_case("CMYK") => ColorSpaceKind::Cmyk,
-                    value => {
-                        return Err(OfdError::Invalid(format!(
-                            "invalid ColorSpace {id} Type: {value}"
-                        )))
-                    }
-                };
-                let bits = node
-                    .attribute("BitsPerComponent")
-                    .unwrap_or("8")
-                    .parse::<u32>()
-                    .map_err(|_| {
-                        OfdError::Invalid(format!("invalid ColorSpace {id} BitsPerComponent"))
-                    })?;
-                if !matches!(bits, 1 | 2 | 4 | 8 | 16) {
-                    return Err(OfdError::Invalid(format!(
-                        "invalid ColorSpace {id} BitsPerComponent: {bits}"
-                    )));
-                }
-                let palette = node
-                    .children()
-                    .find(|child| is_ofd_element(*child, "Palette"))
-                    .into_iter()
-                    .flat_map(|palette| {
-                        palette
-                            .children()
-                            .filter(|child| is_ofd_element(*child, "CV"))
-                    })
-                    .map(|entry| parse_color_channels(element_text(entry).as_ref()))
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(|| {
-                        OfdError::Invalid(format!("ColorSpace {id} has an invalid Palette"))
-                    })?;
-                let channels = match kind {
-                    ColorSpaceKind::Gray => 1,
-                    ColorSpaceKind::Rgb => 3,
-                    ColorSpaceKind::Cmyk => 4,
-                };
-                if palette.iter().any(|entry| {
-                    entry.len() != channels
-                        || entry
-                            .iter()
-                            .any(|value| u32::from(*value) >= (1_u32 << bits))
-                }) {
-                    return Err(OfdError::Invalid(format!(
-                        "ColorSpace {id} Palette has invalid channels or components"
-                    )));
-                }
-                let profile = node
-                    .attribute("Profile")
-                    .map(|location| {
-                        let path = self.required_referenced_entry_path(resolve_path(
-                            &profile_base,
-                            location,
-                        )?)?;
-                        let bytes = self.required_entry(&path)?;
-                        let profile = ColorProfile::new_from_slice(bytes).map_err(|error| {
-                            OfdError::Invalid(format!("invalid ICC profile {path}: {error}"))
-                        })?;
-                        let (expected, layout) = match kind {
-                            ColorSpaceKind::Gray => (DataColorSpace::Gray, Layout::Gray),
-                            ColorSpaceKind::Rgb => (DataColorSpace::Rgb, Layout::Rgb),
-                            ColorSpaceKind::Cmyk => (DataColorSpace::Cmyk, Layout::Rgba),
-                        };
-                        if profile.color_space != expected {
-                            return Err(OfdError::Invalid(format!(
-                                "ICC profile {path} does not match ColorSpace {id} Type"
-                            )));
-                        }
-                        let srgb = ColorProfile::new_srgb();
-                        let options = TransformOptions::default();
-                        if bits == 16 {
-                            profile
-                                .create_transform_16bit(layout, &srgb, Layout::Rgb, options)
-                                .map(ColorTransform::Sixteen)
-                        } else {
-                            profile
-                                .create_transform_8bit(layout, &srgb, Layout::Rgb, options)
-                                .map(ColorTransform::Eight)
-                        }
-                        .map_err(|error| {
-                            OfdError::Invalid(format!("cannot use ICC profile {path}: {error}"))
-                        })
-                    })
-                    .transpose()?;
-                spaces.insert(
-                    key,
-                    ColorSpace {
-                        kind,
-                        bits,
-                        palette,
-                        profile,
-                    },
-                );
-            }
+            self.load_color_spaces_in_file(&resource_path, &mut spaces)?;
         }
         Ok(ColorResources { spaces, default_id })
+    }
+
+    fn load_color_spaces_in_file(
+        &self,
+        resource_path: &str,
+        spaces: &mut HashMap<String, ColorSpace>,
+    ) -> Result<(), OfdError> {
+        if self.entry(resource_path)?.is_none() {
+            return Ok(());
+        }
+        let bytes = self.required_entry(resource_path)?;
+        let parsed = parse_xml(resource_path, bytes)?;
+        let mut ids = HashSet::new();
+        let base = parent_path(resource_path);
+        let profile_base = parsed
+            .root_element()
+            .attribute("BaseLoc")
+            .map(|loc| resolve_resource_base(&base, loc))
+            .transpose()?
+            .unwrap_or(base);
+        for node in parsed
+            .descendants()
+            .filter(|node| is_ofd_descendant(*node, parsed.root_element(), "ColorSpace"))
+        {
+            let id = node.attribute("ID").ok_or_else(|| {
+                OfdError::Invalid(format!("ColorSpace in {resource_path} has no ID"))
+            })?;
+            let key = resource_id_key(id);
+            if !ids.insert(key.clone()) {
+                return Err(OfdError::Invalid(format!(
+                    "{resource_path} contains duplicate ColorSpace ID {id}"
+                )));
+            }
+            if spaces.contains_key(&key) {
+                continue;
+            }
+            let kind = match node.attribute("Type").unwrap_or("RGB") {
+                value if value.eq_ignore_ascii_case("GRAY") => ColorSpaceKind::Gray,
+                value if value.eq_ignore_ascii_case("RGB") => ColorSpaceKind::Rgb,
+                value if value.eq_ignore_ascii_case("CMYK") => ColorSpaceKind::Cmyk,
+                value => {
+                    return Err(OfdError::Invalid(format!(
+                        "invalid ColorSpace {id} Type: {value}"
+                    )))
+                }
+            };
+            let bits = node
+                .attribute("BitsPerComponent")
+                .unwrap_or("8")
+                .parse::<u32>()
+                .map_err(|_| {
+                    OfdError::Invalid(format!("invalid ColorSpace {id} BitsPerComponent"))
+                })?;
+            if !matches!(bits, 1 | 2 | 4 | 8 | 16) {
+                return Err(OfdError::Invalid(format!(
+                    "invalid ColorSpace {id} BitsPerComponent: {bits}"
+                )));
+            }
+            let palette = node
+                .children()
+                .find(|child| is_ofd_element(*child, "Palette"))
+                .into_iter()
+                .flat_map(|palette| {
+                    palette
+                        .children()
+                        .filter(|child| is_ofd_element(*child, "CV"))
+                })
+                .map(|entry| parse_color_channels(element_text(entry).as_ref()))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                    OfdError::Invalid(format!("ColorSpace {id} has an invalid Palette"))
+                })?;
+            let channels = match kind {
+                ColorSpaceKind::Gray => 1,
+                ColorSpaceKind::Rgb => 3,
+                ColorSpaceKind::Cmyk => 4,
+            };
+            if palette.iter().any(|entry| {
+                entry.len() != channels
+                    || entry
+                        .iter()
+                        .any(|value| u32::from(*value) >= (1_u32 << bits))
+            }) {
+                return Err(OfdError::Invalid(format!(
+                    "ColorSpace {id} Palette has invalid channels or components"
+                )));
+            }
+            let profile = node
+                .attribute("Profile")
+                .map(|location| {
+                    let path = self.required_referenced_entry_path(resolve_path(
+                        &profile_base,
+                        location,
+                    )?)?;
+                    let bytes = self.required_entry(&path)?;
+                    let profile = ColorProfile::new_from_slice(bytes).map_err(|error| {
+                        OfdError::Invalid(format!("invalid ICC profile {path}: {error}"))
+                    })?;
+                    let (expected, layout) = match kind {
+                        ColorSpaceKind::Gray => (DataColorSpace::Gray, Layout::Gray),
+                        ColorSpaceKind::Rgb => (DataColorSpace::Rgb, Layout::Rgb),
+                        ColorSpaceKind::Cmyk => (DataColorSpace::Cmyk, Layout::Rgba),
+                    };
+                    if profile.color_space != expected {
+                        return Err(OfdError::Invalid(format!(
+                            "ICC profile {path} does not match ColorSpace {id} Type"
+                        )));
+                    }
+                    let srgb = ColorProfile::new_srgb();
+                    let options = TransformOptions::default();
+                    if bits == 16 {
+                        profile
+                            .create_transform_16bit(layout, &srgb, Layout::Rgb, options)
+                            .map(ColorTransform::Sixteen)
+                    } else {
+                        profile
+                            .create_transform_8bit(layout, &srgb, Layout::Rgb, options)
+                            .map(ColorTransform::Eight)
+                    }
+                    .map_err(|error| {
+                        OfdError::Invalid(format!("cannot use ICC profile {path}: {error}"))
+                    })
+                })
+                .transpose()?;
+            spaces.insert(
+                key,
+                ColorSpace {
+                    kind,
+                    bits,
+                    palette,
+                    profile,
+                },
+            );
+        }
+        Ok(())
     }
 
     fn check_color_space_reference_issues(
@@ -33873,11 +33930,7 @@ fn svg_pattern(
     if !has_graphics {
         if let Some(thumbnail) = cell.attribute("Thumbnail") {
             let (path, format) = document
-                .media_resource_for_page(
-                    resources.source_path,
-                    resources.document_index,
-                    thumbnail,
-                )?
+                .resolve_media_for_svg(resources, thumbnail)?
                 .ok_or_else(|| {
                     OfdError::Invalid(format!(
                         "Pattern thumbnail resource {thumbnail} is not defined"
