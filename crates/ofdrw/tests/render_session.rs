@@ -458,3 +458,103 @@ fn missing_profile_in_second_body_does_not_block_first_page() {
     assert!(expected.contains("missing.icc"));
     assert_eq!(session.page_rgba(1, 72.0).unwrap_err().to_string(), expected);
 }
+
+#[test]
+fn cross_dpi_render_tree_cache_and_isolated_profiling() {
+    let mut doc = OfdDocument::new();
+    doc.add_blank_page(100.0, 120.0).unwrap();
+    let page_path = doc.pages().unwrap()[0].path.clone();
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Area><ofd:PhysicalBox>0 0 100 120</ofd:PhysicalBox></ofd:Area>
+  <ofd:Content>
+    <ofd:Layer ID="10" Type="Body">
+      <ofd:PathObject ID="11" Boundary="10 10 50 30" Fill="true" Stroke="false">
+        <ofd:FillColor Value="40 90 180"/>
+        <ofd:AbbreviatedData>M 0 0 L 50 0 L 50 30 L 0 30 C</ofd:AbbreviatedData>
+      </ofd:PathObject>
+    </ofd:Layer>
+  </ofd:Content>
+</ofd:Page>"#;
+    doc.set_entry(&page_path, xml.as_bytes().to_vec()).unwrap();
+
+    let doc = Arc::new(doc);
+    let session = OfdRenderSession::new(Arc::clone(&doc)).unwrap();
+    let (thumb, t1) = session.page_rgba_profiled(0, 36.0).unwrap();
+    assert_eq!(t1.misses, 1);
+    assert_eq!(t1.hits, 0);
+    assert!(t1.svg_bytes > 0);
+
+    // Rendering the same page at hover DPI must hit the DPI-independent tree cache.
+    let (hover, t2) = session.page_rgba_profiled(0, 120.0).unwrap();
+    assert_eq!(t2.hits, 1);
+    assert_eq!(t2.misses, 0);
+    assert_eq!(t2.parse_tree, std::time::Duration::ZERO);
+    assert!(hover.width > thumb.width * 3);
+    assert_rgba_equal(&doc, &session, 0, 120.0);
+}
+
+#[test]
+fn simple_image_only_page_uses_fast_raster_path_with_matching_output() {
+    let mut doc = OfdDocument::new();
+    doc.add_blank_page(100.0, 100.0).unwrap();
+    // Create a simple 16x16 solid-blue PNG in memory.
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, 16, 16);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        let mut data = Vec::with_capacity(16 * 16 * 4);
+        for _ in 0..(16 * 16) {
+            data.extend_from_slice(&[20, 100, 220, 255]);
+        }
+        writer.write_image_data(&data).unwrap();
+    }
+    doc.set_entry("Doc_0/Res/scan.png", png_bytes).unwrap();
+    doc.set_entry(
+        "Doc_0/DocumentRes.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Res xmlns:ofd="http://www.ofdspec.org/2016" BaseLoc="Res">
+  <ofd:MultiMedias>
+    <ofd:MultiMedia ID="5" Type="Image" Format="PNG">
+      <ofd:MediaFile>scan.png</ofd:MediaFile>
+    </ofd:MultiMedia>
+  </ofd:MultiMedias>
+</ofd:Res>"#
+            .to_vec(),
+    )
+    .unwrap();
+    let doc_xml = std::str::from_utf8(doc.entry("Doc_0/Document.xml").unwrap().unwrap())
+        .unwrap()
+        .replace(
+            "</ofd:CommonData>",
+            "<ofd:DocumentRes>DocumentRes.xml</ofd:DocumentRes></ofd:CommonData>",
+        );
+    doc.set_entry("Doc_0/Document.xml", doc_xml.into_bytes())
+        .unwrap();
+    let page_path = doc.pages().unwrap()[0].path.clone();
+    let page_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Area><ofd:PhysicalBox>0 0 100 100</ofd:PhysicalBox></ofd:Area>
+  <ofd:Content>
+    <ofd:Layer ID="10" Type="Body">
+      <ofd:ImageObject ID="11" Boundary="10 10 80 80" CTM="80 0 0 80 0 0" ResourceID="5"/>
+    </ofd:Layer>
+  </ofd:Content>
+</ofd:Page>"#;
+    doc.set_entry(&page_path, page_xml.as_bytes().to_vec()).unwrap();
+
+    let doc = Arc::new(doc);
+    let session = OfdRenderSession::new(Arc::clone(&doc)).unwrap();
+    let (fast, timings) = session.page_rgba_profiled(0, 72.0).unwrap();
+    assert_eq!(timings.fast_image_hits, 1);
+    assert_eq!(timings.parse_tree, std::time::Duration::ZERO);
+    let reference = doc.page_rgba(0, 72.0).unwrap();
+    assert_eq!((fast.width, fast.height), (reference.width, reference.height));
+    // Check center pixel is exact blue and corner pixel is exact white.
+    let corner = &fast.pixels[0..4];
+    assert_eq!(corner, &[255, 255, 255, 255]);
+    let mid = ((fast.height as usize / 2) * fast.width as usize + (fast.width as usize / 2)) * 4;
+    assert_eq!(&fast.pixels[mid..mid + 4], &[20, 100, 220, 255]);
+}

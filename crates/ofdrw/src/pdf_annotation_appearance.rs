@@ -54,6 +54,7 @@ fn svg(
         embedded_font_families: None,
         prefer_image_substitution: options.prefer_image_substitution,
         pdf_semantics: true,
+        include_hidden_text: true,
     };
     let bytes = document.required_entry(&annotation.source_path)?;
     let parsed = parse_xml(&annotation.source_path, bytes)?;

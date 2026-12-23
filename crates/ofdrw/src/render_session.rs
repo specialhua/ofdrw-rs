@@ -23,6 +23,9 @@ pub struct RenderTimings {
     pub hits: usize,
     pub misses: usize,
     pub bypasses: usize,
+    pub fast_image_hits: usize,
+    pub svg_bytes: usize,
+    pub svg_build: std::time::Duration,
     pub fontdb_clone: std::time::Duration,
     pub embedded_fonts: std::time::Duration,
     pub parse_tree: std::time::Duration,
@@ -36,6 +39,10 @@ struct DocBodyRenderIndex {
     templates: Result<BTreeMap<String, Option<String>>, String>,
     /// Document-body fonts in `PublicRes` -> `DocumentRes` order, deduped by `resource_id_key`.
     fonts: Vec<FontInfo>,
+    /// Cached embedded font paths in exact `build_raster_embedded_font_tokens` order.
+    embedded_font_paths: Vec<String>,
+    /// Lazily initialized shared fontdb with this body's embedded fonts loaded once.
+    render_fontdb: OnceLock<Result<CachedRenderFontDb, String>>,
     /// `DocumentRes` -> `PublicRes` first-wins maps.
     composite_units: HashMap<String, String>,
     draw_params: HashMap<String, String>,
@@ -100,6 +107,7 @@ impl<'a> ResolvedSourceResources<'a> {
         embedded_font_families: Option<&'a HashMap<String, String>>,
         prefer_image_substitution: bool,
         pdf_semantics: bool,
+        include_hidden_text: bool,
     ) -> SvgRenderResources<'_> {
         match self {
             Self::Shared(body) => SvgRenderResources {
@@ -113,6 +121,7 @@ impl<'a> ResolvedSourceResources<'a> {
                 embedded_font_families,
                 prefer_image_substitution,
                 pdf_semantics,
+                include_hidden_text,
             },
             Self::Merged(merged) => SvgRenderResources {
                 document_index,
@@ -125,6 +134,7 @@ impl<'a> ResolvedSourceResources<'a> {
                 embedded_font_families,
                 prefer_image_substitution,
                 pdf_semantics,
+                include_hidden_text,
             },
         }
     }
@@ -224,6 +234,18 @@ impl OfdRenderSession {
         self.page_rgba_with_options(index, dpi, RenderOptions::default())
     }
 
+    /// Render a page to straight RGBA pixels and return isolated per-call stage timings
+    /// (independent of any concurrent renders on other threads).
+    pub fn page_rgba_profiled(
+        &self,
+        index: usize,
+        dpi: f64,
+    ) -> Result<(PageRgba, RenderTimings), OfdError> {
+        let mut local = RenderTimings::default();
+        let page = self.page_rgba_inner(index, dpi, RenderOptions::default(), Some(&mut local))?;
+        Ok((page, local))
+    }
+
     /// Render a page to straight RGBA pixels with explicit render options.
     pub fn page_rgba_with_options(
         &self,
@@ -231,26 +253,354 @@ impl OfdRenderSession {
         dpi: f64,
         options: RenderOptions,
     ) -> Result<PageRgba, OfdError> {
+        self.page_rgba_inner(index, dpi, options, None)
+    }
+
+    fn page_rgba_inner(
+        &self,
+        index: usize,
+        dpi: f64,
+        options: RenderOptions,
+        mut local_profile: Option<&mut RenderTimings>,
+    ) -> Result<PageRgba, OfdError> {
         if !dpi.is_finite() || !(1.0..=1200.0).contains(&dpi) {
             return Err(OfdError::Invalid(
                 "render DPI must be between 1 and 1200".into(),
             ));
         }
+        let track = self.profile.get().is_some() || local_profile.is_some();
+        if let Some((fast_page, raster_dur)) =
+            self.try_render_simple_image_page(index, dpi, options)?
+        {
+            if track {
+                let record = |t: &mut RenderTimings| {
+                    t.fast_image_hits += 1;
+                    t.rasterize += raster_dur;
+                };
+                if let Some(profile) = self.profile.get() {
+                    record(&mut profile.lock().unwrap());
+                }
+                if let Some(local) = local_profile.as_deref_mut() {
+                    record(local);
+                }
+            }
+            return Ok(fast_page);
+        }
+
+        let t_svg = track.then(std::time::Instant::now);
         let (svg, embedded_font_paths) =
             self.render_page_svg_body(index, options, false, 0, false, false)?;
-        let mut embedded_fonts = Vec::with_capacity(embedded_font_paths.len());
-        for path in &embedded_font_paths {
-            embedded_fonts.push(self.document.required_entry(path)?);
+        let svg_dur = t_svg.map(|t| t.elapsed()).unwrap_or_default();
+        if track {
+            if let Some(profile) = self.profile.get() {
+                profile.lock().unwrap().svg_build += svg_dur;
+            }
+            if let Some(local) = local_profile.as_deref_mut() {
+                local.svg_build += svg_dur;
+            }
         }
-        let pixmap =
-            self.document
-                .render_page_svg_with_fonts(dpi, &svg, &embedded_fonts, true, self.profile.get())?;
+
+        let page = &self.pages[index];
+        let body = self
+            .doc_bodies
+            .get(page.document_index)
+            .and_then(Option::as_ref);
+        let cached_fontdb = if let Some(body) =
+            body.filter(|body| body.embedded_font_paths == embedded_font_paths)
+        {
+            let mut init_clone = std::time::Duration::ZERO;
+            let mut init_load = std::time::Duration::ZERO;
+            let res = body.render_fontdb.get_or_init(|| {
+                let mut font_slices = Vec::with_capacity(body.embedded_font_paths.len());
+                for path in &body.embedded_font_paths {
+                    match self.document.required_entry(path) {
+                        Ok(bytes) => font_slices.push(bytes),
+                        Err(err) => return Err(err.to_string()),
+                    }
+                }
+                let (built, c_time, l_time) = build_cached_render_fontdb(&font_slices);
+                init_clone = c_time;
+                init_load = l_time;
+                Ok(built)
+            });
+            if track && (init_clone > std::time::Duration::ZERO || init_load > std::time::Duration::ZERO) {
+                if let Some(profile) = self.profile.get() {
+                    let mut p = profile.lock().unwrap();
+                    p.fontdb_clone += init_clone;
+                    p.embedded_fonts += init_load;
+                }
+                if let Some(local) = local_profile.as_deref_mut() {
+                    local.fontdb_clone += init_clone;
+                    local.embedded_fonts += init_load;
+                }
+            }
+            res.as_ref().ok()
+        } else {
+            None
+        };
+
+        let mut embedded_fonts = Vec::new();
+        if cached_fontdb.is_none() {
+            embedded_fonts.reserve(embedded_font_paths.len());
+            for path in &embedded_font_paths {
+                embedded_fonts.push(self.document.required_entry(path)?);
+            }
+        }
+        let pixmap = self.document.render_page_svg_with_fonts(
+            dpi,
+            &svg,
+            &embedded_fonts,
+            cached_fontdb,
+            true,
+            self.profile.get(),
+            local_profile,
+        )?;
         let image = straight_rgba(&pixmap);
         Ok(PageRgba {
             width: image.width(),
             height: image.height(),
             pixels: image.into_raw(),
         })
+    }
+
+    /// Fast direct rasterization for pure scanned/image-only OFD pages: bypasses
+    /// PNG re-encoding, Base64, SVG serialization/parsing, and `usvg` tree construction.
+    fn try_render_simple_image_page(
+        &self,
+        index: usize,
+        dpi: f64,
+        options: RenderOptions,
+    ) -> Result<Option<(PageRgba, std::time::Duration)>, OfdError> {
+        let Some(page) = self.pages.get(index) else {
+            return Ok(None);
+        };
+        let page_key = (page.document_index, page_id_key(&page.id));
+        if self.duplicate_page_ids.contains(&page_key) || page.application_box.is_some() {
+            return Ok(None);
+        }
+        let Some([px, py, pw, ph]) = page.physical_box else {
+            return Ok(None);
+        };
+        if pw <= 0.0 || ph <= 0.0 {
+            return Ok(None);
+        }
+        let Some(Some(body)) = self.doc_bodies.get(page.document_index) else {
+            return Ok(None);
+        };
+        if self
+            .annotations_by_page
+            .as_ref()
+            .ok()
+            .is_some_and(|map| map.contains_key(&page_key))
+            || self.signatures_by_page.contains_key(&page_key)
+        {
+            return Ok(None);
+        }
+        let Ok(page_bytes) = self.document.required_entry(&page.path) else {
+            return Ok(None);
+        };
+        let Ok(page_xml) = parse_xml(&page.path, page_bytes) else {
+            return Ok(None);
+        };
+        let root = page_xml.root_element();
+        if root
+            .children()
+            .any(|node| is_ofd_element(node, "Template") || is_ofd_element(node, "PageRes"))
+        {
+            return Ok(None);
+        }
+        let Some(content) = root
+            .children()
+            .find(|node| is_ofd_element(*node, "Content"))
+        else {
+            return Ok(None);
+        };
+
+        struct SimpleImageDraw {
+            media_path: String,
+            format: Option<String>,
+            dst_x: i64,
+            dst_y: i64,
+            dst_w: u32,
+            dst_h: u32,
+            nearest: bool,
+        }
+
+        let target_w = ((pw * dpi / 25.4).round().max(1.0)) as u32;
+        let target_h = ((ph * dpi / 25.4).round().max(1.0)) as u32;
+        let pixels = u64::from(target_w) * u64::from(target_h);
+        if pixels == 0 || pixels > 64_000_000 {
+            return Ok(None);
+        }
+        let scale_x = f64::from(target_w) / pw;
+        let scale_y = f64::from(target_h) / ph;
+
+        let mut layers = Vec::new();
+        for (layer_idx, layer) in content
+            .children()
+            .filter(|node| is_ofd_element(*node, "Layer"))
+            .enumerate()
+        {
+            let Ok((_, type_order)) = layer_type_order(layer.attribute("Type")) else {
+                return Ok(None);
+            };
+            layers.push((type_order, layer_idx, layer));
+        }
+        layers.sort_by_key(|(type_order, layer_idx, _)| (*type_order, *layer_idx));
+
+        let mut draws = Vec::new();
+        for (_, _, layer) in layers {
+            for obj in page_block_graphic_objects(layer) {
+                if !is_element(obj, "ImageObject") {
+                    return Ok(None);
+                }
+                let Ok(alpha) = visible_graphic_alpha(obj) else {
+                    return Ok(None);
+                };
+                let Some(alpha) = alpha else {
+                    continue;
+                };
+                if alpha != 255
+                    || obj.attribute("ImageMask").is_some()
+                    || obj.attribute("DrawParam").is_some()
+                    || obj
+                        .attribute("BlendMode")
+                        .is_some_and(|m| !m.eq_ignore_ascii_case("normal"))
+                    || obj.children().any(|child| {
+                        is_ofd_element(child, "Clips") || is_ofd_element(child, "Border")
+                    })
+                {
+                    return Ok(None);
+                }
+                let Some(res_id) = obj.attribute("ResourceID") else {
+                    continue;
+                };
+                let selected_id = if options.prefer_image_substitution {
+                    obj.attribute("Substitution").unwrap_or(res_id)
+                } else {
+                    res_id
+                };
+                let Some(Ok((media_path, format))) =
+                    body.media.get(&resource_id_key(selected_id))
+                else {
+                    return Ok(None);
+                };
+                let Some([bx, by, bw, bh]) = obj.attribute("Boundary").and_then(parse_box) else {
+                    return Ok(None);
+                };
+                if bw <= 0.0 || bh <= 0.0 {
+                    return Ok(None);
+                }
+                let (ix, iy, iw, ih) = match obj.attribute("CTM") {
+                    None => (bx, by, 1.0, 1.0),
+                    Some(raw) => {
+                        let vals: Vec<f64> = raw
+                            .split_whitespace()
+                            .filter_map(|s| s.parse::<f64>().ok())
+                            .collect();
+                        if vals.len() != 6
+                            || !vals.iter().all(|v| v.is_finite())
+                            || vals[1].abs() > 1e-6
+                            || vals[2].abs() > 1e-6
+                            || vals[0] <= 0.0
+                            || vals[3] <= 0.0
+                        {
+                            return Ok(None);
+                        }
+                        (bx + vals[4], by + vals[5], vals[0], vals[3])
+                    }
+                };
+                // Only take the fast path when the image rect does not require boundary clipping.
+                if ix < bx - 0.5
+                    || iy < by - 0.5
+                    || ix + iw > bx + bw + 0.5
+                    || iy + ih > by + bh + 0.5
+                {
+                    return Ok(None);
+                }
+                let nearest = match obj.attribute("Interpolate") {
+                    Some(v) if v.eq_ignore_ascii_case("false") => true,
+                    Some(v) if v.eq_ignore_ascii_case("true") => false,
+                    None => false,
+                    Some(_) => return Ok(None),
+                };
+                let dst_x = ((ix - px) * scale_x).round() as i64;
+                let dst_y = ((iy - py) * scale_y).round() as i64;
+                let dst_w = (iw * scale_x).round().max(1.0) as u32;
+                let dst_h = (ih * scale_y).round().max(1.0) as u32;
+                draws.push(SimpleImageDraw {
+                    media_path: media_path.clone(),
+                    format: format.clone(),
+                    dst_x,
+                    dst_y,
+                    dst_w,
+                    dst_h,
+                    nearest,
+                });
+            }
+        }
+        if draws.is_empty() {
+            return Ok(None);
+        }
+
+        let t0 = std::time::Instant::now();
+        self.source_xml_parses.fetch_add(1, Ordering::Relaxed);
+        let mut canvas = vec![255u8; (target_w as usize) * (target_h as usize) * 4];
+        for draw in draws {
+            let Some(bytes) = self.document.entry(&draw.media_path)? else {
+                continue;
+            };
+            let decoded = match decode_image_direct(bytes, draw.format.as_deref()) {
+                Ok(img) => img,
+                Err(_) => return Ok(None),
+            };
+            let filter = if draw.nearest {
+                image::imageops::FilterType::Nearest
+            } else {
+                image::imageops::FilterType::Triangle
+            };
+            let resized = if decoded.width() == draw.dst_w && decoded.height() == draw.dst_h {
+                decoded
+            } else {
+                image::imageops::resize(&decoded, draw.dst_w, draw.dst_h, filter)
+            };
+            let src_raw = resized.as_raw();
+            let sw = resized.width() as usize;
+            let sh = resized.height() as usize;
+            let tw = target_w as usize;
+            let th = target_h as usize;
+            let y0 = draw.dst_y.max(0) as usize;
+            let x0 = draw.dst_x.max(0) as usize;
+            let y_end = (draw.dst_y + sh as i64).min(th as i64).max(0) as usize;
+            let x_end = (draw.dst_x + sw as i64).min(tw as i64).max(0) as usize;
+            for y in y0..y_end {
+                let sy = (y as i64 - draw.dst_y) as usize;
+                for x in x0..x_end {
+                    let sx = (x as i64 - draw.dst_x) as usize;
+                    let si = (sy * sw + sx) * 4;
+                    let di = (y * tw + x) * 4;
+                    let a = src_raw[si + 3];
+                    if a == 255 {
+                        canvas[di..di + 4].copy_from_slice(&src_raw[si..si + 4]);
+                    } else if a > 0 {
+                        let af = u32::from(a);
+                        let inv = 255 - af;
+                        canvas[di] = ((u32::from(src_raw[si]) * af + u32::from(canvas[di]) * inv + 127) / 255) as u8;
+                        canvas[di + 1] = ((u32::from(src_raw[si + 1]) * af + u32::from(canvas[di + 1]) * inv + 127) / 255) as u8;
+                        canvas[di + 2] = ((u32::from(src_raw[si + 2]) * af + u32::from(canvas[di + 2]) * inv + 127) / 255) as u8;
+                        canvas[di + 3] = 255;
+                    }
+                }
+            }
+        }
+        Ok(Some((
+            PageRgba {
+                width: target_w,
+                height: target_h,
+                pixels: canvas,
+            },
+            t0.elapsed(),
+        )))
     }
 
     /// Export one page as standalone SVG using the session's cached indexes.
@@ -297,15 +647,21 @@ impl OfdRenderSession {
         let Some(body) = body else {
             // An unused or shadowed resource can prevent building the shared index.
             // Let the original per-page lookup decide whether this page is renderable.
-            let svg = self.document.page_svg_for_output_inner(
-                index, options, for_print, nested_seal_depth, embed_fonts, pdf_semantics,
-            )?;
-            let paths = if embed_fonts {
-                Vec::new()
+            let (paths, tokens) = if embed_fonts {
+                (Vec::new(), HashMap::new())
             } else {
-                self.document.fonts_for_page_sources(index)?.into_iter()
-                    .filter_map(|font| font.embedded_path).collect()
+                build_raster_embedded_font_tokens(&self.document.fonts_for_page_sources(index)?)
             };
+            let svg = self.document.page_svg_for_output_with_tokens(
+                index,
+                options,
+                for_print,
+                nested_seal_depth,
+                embed_fonts,
+                pdf_semantics,
+                (!tokens.is_empty()).then_some(&tokens),
+                embed_fonts || pdf_semantics,
+            )?;
             return Ok((svg, paths));
         };
 
@@ -396,12 +752,12 @@ impl OfdRenderSession {
             }
         }
 
-        let mut embedded_font_paths = Vec::new();
-        for font in &all_source_fonts {
-            if let Some(path) = font.embedded_path.as_ref() {
-                embedded_font_paths.push(path.clone());
-            }
-        }
+        let (embedded_font_paths, raster_tokens) = if embed_fonts {
+            (Vec::new(), HashMap::new())
+        } else {
+            build_raster_embedded_font_tokens(&all_source_fonts)
+        };
+        let include_hidden_text = embed_fonts || pdf_semantics;
 
         let mut svg = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}mm\" height=\"{height}mm\" viewBox=\"{x} {y} {width} {height}\">"
@@ -422,6 +778,8 @@ impl OfdRenderSession {
                 ));
             }
             Some(families)
+        } else if !raster_tokens.is_empty() {
+            Some(raster_tokens)
         } else {
             None
         };
@@ -501,6 +859,7 @@ impl OfdRenderSession {
                 font_families.as_ref(),
                 options.prefer_image_substitution,
                 pdf_semantics,
+                include_hidden_text,
             );
             svg.push_str(&format!(
                 "<g data-ofd-source=\"{}\" data-ofd-layer=\"{}\">",
@@ -532,6 +891,7 @@ impl OfdRenderSession {
                 font_families.as_ref(),
                 options.prefer_image_substitution,
                 pdf_semantics,
+                include_hidden_text,
             );
             let separate_appearances = for_print
                 && page_annotations
@@ -979,16 +1339,75 @@ fn build_doc_body_index(
 
     let default_id = child_text_ofd(common, "DefaultCS");
 
+    let (embedded_font_paths, _) = build_raster_embedded_font_tokens(&fonts);
+
     Ok(DocBodyRenderIndex {
         root_path,
         base_dir,
         templates,
         fonts,
+        embedded_font_paths,
+        render_fontdb: OnceLock::new(),
         composite_units,
         draw_params,
         colors: ColorResources { spaces, default_id },
         media,
     })
+}
+
+fn decode_image_direct(bytes: &[u8], format: Option<&str>) -> Result<image::RgbaImage, OfdError> {
+    if is_jpeg2000(bytes) || format.is_some_and(|v| v.eq_ignore_ascii_case("JPEG2000")) {
+        return decode_jpeg2000(bytes).map(|img| img.to_rgba8());
+    }
+    if bytes.starts_with(&justbig2::header::MAGIC)
+        || format.is_some_and(|v| {
+            v.eq_ignore_ascii_case("JB2")
+                || v.eq_ignore_ascii_case("JBIG2")
+                || v.eq_ignore_ascii_case("GBIG2")
+        })
+    {
+        let standalone = bytes.starts_with(&justbig2::header::MAGIC);
+        check_jbig2_dimensions(bytes, standalone)?;
+        let image = if standalone {
+            hayro_jbig2::Image::new(bytes)
+        } else {
+            hayro_jbig2::Image::new_embedded(bytes, None)
+        }
+        .map_err(|error| OfdError::Invalid(format!("cannot decode JBIG2 image: {error}")))?;
+        let w = image.width();
+        let h = image.height();
+        let mut samples = bilevel::BilevelSamples::new(w, h)?;
+        image
+            .decode(&mut samples)
+            .map_err(|error| OfdError::Invalid(format!("cannot decode JBIG2 image: {error}")))?;
+        let bitmap = samples.finish()?;
+        let row_bytes = (w as usize).div_ceil(8);
+        let mut rgba = vec![255u8; (w as usize) * (h as usize) * 4];
+        for y in 0..(h as usize) {
+            let row = &bitmap[y * row_bytes..];
+            for x in 0..(w as usize) {
+                let bit = (row[x / 8] >> (7 - (x % 8))) & 1;
+                let v = if bit != 0 { 255u8 } else { 0u8 };
+                let idx = (y * (w as usize) + x) * 4;
+                rgba[idx] = v;
+                rgba[idx + 1] = v;
+                rgba[idx + 2] = v;
+                rgba[idx + 3] = 255;
+            }
+        }
+        return image::RgbaImage::from_raw(w, h, rgba)
+            .ok_or_else(|| OfdError::Invalid("invalid JBIG2 dimensions".into()));
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| OfdError::Invalid(format!("cannot identify image: {error}")))?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map(|img| img.to_rgba8())
+        .map_err(|error| OfdError::Invalid(format!("cannot decode image: {error}")))
 }
 
 fn load_media_in_resource_file(

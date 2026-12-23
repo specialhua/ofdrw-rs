@@ -107,24 +107,41 @@ pub struct Sm2DistinguishingIds<'a> {
     pub signature: &'a str,
 }
 static SYSTEM_FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+static SYSTEM_FALLBACK_FACES: OnceLock<Vec<usvg::fontdb::ID>> = OnceLock::new();
+static SYSTEM_FALLBACK_CACHE: OnceLock<
+    std::sync::RwLock<HashMap<(char, u8), Option<usvg::fontdb::ID>>>,
+> = OnceLock::new();
 static PDF_FONTS: OnceLock<Arc<svg2pdf::usvg::fontdb::Database>> = OnceLock::new();
 // Parsed SVG text is expensive for large CJK fonts. Key by all parser inputs so
 // raw edits and embedded-font replacements cannot reuse a stale render tree.
 type RenderTreeCache = VecDeque<([u8; 32], Arc<usvg::Tree>)>;
 static RENDER_TREES: OnceLock<Mutex<RenderTreeCache>> = OnceLock::new();
-const RENDER_TREE_CACHE_ENTRIES: usize = 4;
+const RENDER_TREE_CACHE_ENTRIES: usize = 16;
 const RENDER_TREE_CACHE_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const RENDER_TREE_CACHE_PIXELS: u64 = 8_000_000;
+const RENDER_TREE_REF_DPI: f64 = 96.0;
 
-fn render_tree_key(svg: &str, dpi: f32, embedded_fonts: &[&[u8]]) -> [u8; 32] {
+pub(crate) struct CachedRenderFontDb {
+    pub(crate) fontdb: Arc<usvg::fontdb::Database>,
+    pub(crate) embedded_ids: Arc<Vec<Option<usvg::fontdb::ID>>>,
+    pub(crate) embedded_hash: [u8; 32],
+    pub(crate) embedded_bytes: usize,
+}
+
+fn hash_embedded_fonts(embedded_fonts: &[&[u8]]) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(dpi.to_bits().to_le_bytes());
-    hash.update((svg.len() as u64).to_le_bytes());
-    hash.update(svg.as_bytes());
     for font in embedded_fonts {
         hash.update((font.len() as u64).to_le_bytes());
         hash.update(font);
     }
+    hash.finalize().into()
+}
+
+fn render_tree_key_with_font_hash(svg: &str, embedded_hash: [u8; 32]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update((svg.len() as u64).to_le_bytes());
+    hash.update(svg.as_bytes());
+    hash.update(embedded_hash);
     hash.finalize().into()
 }
 
@@ -166,13 +183,299 @@ fn preferred_font_family(families: &[String]) -> Option<String> {
         .or_else(|| families.first().cloned())
 }
 
+fn is_preferred_fallback_family(name: &str) -> bool {
+    name.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        || [
+            "Noto Serif CJK",
+            "Noto Sans CJK",
+            "Source Han",
+            "SimSun",
+            "NSimSun",
+            "SimHei",
+            "FangSong",
+            "KaiTi",
+            "Microsoft YaHei",
+            "WenQuanYi",
+            "AR PL",
+            "Fandol",
+            "STSong",
+            "STHeiti",
+            "STFangsong",
+            "STKaiti",
+            "Songti",
+            "PingFang",
+            "Times New Roman",
+            "Liberation",
+            "DejaVu",
+            "Arial",
+            "Helvetica",
+        ]
+        .iter()
+        .any(|key| name.contains(key))
+}
+
 fn system_fonts() -> Arc<usvg::fontdb::Database> {
     Arc::clone(SYSTEM_FONTS.get_or_init(|| {
         let mut database = usvg::fontdb::Database::new();
         database.load_system_fonts();
         set_fallback_font_family(&mut database);
+
+        // Pre-share (read-only mmap) commonly used CJK/Latin system fonts once and build
+        // a prioritized fallback face index so `usvg` never repeats open/mmap/munmap syscalls
+        // or linearly scans hundreds of non-CJK fonts on disk per `<text>` element.
+        let mut preferred_ids = Vec::new();
+        let mut other_ids = Vec::new();
+        for face in database.faces() {
+            if face
+                .families
+                .iter()
+                .any(|(name, _)| is_preferred_fallback_family(name))
+            {
+                preferred_ids.push(face.id);
+            } else {
+                other_ids.push(face.id);
+            }
+        }
+        for &id in &preferred_ids {
+            // SAFETY: System font files are static read-only resources; fontdb deduplicates
+            // shared mappings by file path across faces in the same `.ttc` collection.
+            unsafe {
+                let _ = database.make_shared_face_data(id);
+            }
+        }
+        let mut ordered = preferred_ids;
+        ordered.extend(other_ids);
+        let _ = SYSTEM_FALLBACK_FACES.set(ordered);
         Arc::new(database)
     }))
+}
+
+fn build_cached_render_fontdb(
+    embedded_fonts: &[&[u8]],
+) -> (CachedRenderFontDb, std::time::Duration, std::time::Duration) {
+    let base = system_fonts();
+    let embedded_hash = hash_embedded_fonts(embedded_fonts);
+    let embedded_bytes: usize = embedded_fonts.iter().map(|data| data.len()).sum();
+    if embedded_fonts.is_empty() {
+        return (
+            CachedRenderFontDb {
+                fontdb: base,
+                embedded_ids: Arc::new(Vec::new()),
+                embedded_hash,
+                embedded_bytes: 0,
+            },
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        );
+    }
+    let t_clone = std::time::Instant::now();
+    let mut db = (*base).clone();
+    let clone_time = t_clone.elapsed();
+    let t_load = std::time::Instant::now();
+    let mut embedded_ids = Vec::with_capacity(embedded_fonts.len());
+    for data in embedded_fonts {
+        let ids = db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(data.to_vec())));
+        embedded_ids.push(ids.first().copied());
+    }
+    if SYSTEM_FONTS.get().is_some_and(|fonts| fonts.is_empty()) {
+        set_fallback_font_family(&mut db);
+    }
+    let load_time = t_load.elapsed();
+    (
+        CachedRenderFontDb {
+            fontdb: Arc::new(db),
+            embedded_ids: Arc::new(embedded_ids),
+            embedded_hash,
+            embedded_bytes,
+        },
+        clone_time,
+        load_time,
+    )
+}
+
+fn build_raster_embedded_font_tokens(fonts: &[FontInfo]) -> (Vec<String>, HashMap<String, String>) {
+    let mut paths = Vec::new();
+    let mut tokens = HashMap::new();
+    for font in fonts {
+        let Some(path) = font.embedded_path.as_ref() else {
+            continue;
+        };
+        if !tokens.contains_key(path) {
+            let idx = paths.len();
+            paths.push(path.clone());
+            tokens.insert(path.clone(), format!("ofd-emb-{idx}"));
+        }
+    }
+    (paths, tokens)
+}
+
+fn font_face_has_char(fontdb: &usvg::fontdb::Database, id: usvg::fontdb::ID, c: char) -> bool {
+    fontdb.with_face_data(id, |data, face_index| {
+        ttf_parser::Face::parse(data, face_index)
+            .ok()
+            .and_then(|face| face.glyph_index(c))
+            .is_some()
+    }) == Some(true)
+}
+
+fn build_fast_font_resolver(
+    embedded_ids: Arc<Vec<Option<usvg::fontdb::ID>>>,
+) -> usvg::FontResolver<'static> {
+    let select_cache: Mutex<HashMap<(Vec<String>, u16, u8, u8), Option<usvg::fontdb::ID>>> =
+        Mutex::new(HashMap::new());
+    let select_font: usvg::FontSelectionFn<'static> = Box::new(move |font, fontdb| {
+        let mut skip_first = false;
+        let families = font.families();
+        if let Some(usvg::FontFamily::Named(name)) = families.first() {
+            if let Some(idx) = name
+                .strip_prefix("ofd-emb-")
+                .and_then(|rest| rest.parse::<usize>().ok())
+            {
+                if let Some(id) = embedded_ids.get(idx).copied().flatten() {
+                    return Some(id);
+                }
+                skip_first = true;
+            }
+        }
+
+        let style_code = match font.style() {
+            usvg::FontStyle::Normal => 0u8,
+            usvg::FontStyle::Italic => 1,
+            usvg::FontStyle::Oblique => 2,
+        };
+        let stretch_code = match font.stretch() {
+            usvg::FontStretch::UltraCondensed => 0u8,
+            usvg::FontStretch::ExtraCondensed => 1,
+            usvg::FontStretch::Condensed => 2,
+            usvg::FontStretch::SemiCondensed => 3,
+            usvg::FontStretch::Normal => 4,
+            usvg::FontStretch::SemiExpanded => 5,
+            usvg::FontStretch::Expanded => 6,
+            usvg::FontStretch::ExtraExpanded => 7,
+            usvg::FontStretch::UltraExpanded => 8,
+        };
+        let families_slice = if skip_first {
+            &families[1..]
+        } else {
+            families
+        };
+        let cache_key = (
+            families_slice.iter().map(ToString::to_string).collect(),
+            font.weight(),
+            style_code,
+            stretch_code,
+        );
+        if let Ok(cache) = select_cache.lock() {
+            if let Some(&cached) = cache.get(&cache_key) {
+                return cached;
+            }
+        }
+
+        let mut name_list = Vec::with_capacity(families_slice.len() + 1);
+        for family in families_slice {
+            name_list.push(match family {
+                usvg::FontFamily::Serif => usvg::fontdb::Family::Serif,
+                usvg::FontFamily::SansSerif => usvg::fontdb::Family::SansSerif,
+                usvg::FontFamily::Cursive => usvg::fontdb::Family::Cursive,
+                usvg::FontFamily::Fantasy => usvg::fontdb::Family::Fantasy,
+                usvg::FontFamily::Monospace => usvg::fontdb::Family::Monospace,
+                usvg::FontFamily::Named(s) => usvg::fontdb::Family::Name(s.as_str()),
+            });
+        }
+        name_list.push(usvg::fontdb::Family::Serif);
+        let stretch = match font.stretch() {
+            usvg::FontStretch::UltraCondensed => usvg::fontdb::Stretch::UltraCondensed,
+            usvg::FontStretch::ExtraCondensed => usvg::fontdb::Stretch::ExtraCondensed,
+            usvg::FontStretch::Condensed => usvg::fontdb::Stretch::Condensed,
+            usvg::FontStretch::SemiCondensed => usvg::fontdb::Stretch::SemiCondensed,
+            usvg::FontStretch::Normal => usvg::fontdb::Stretch::Normal,
+            usvg::FontStretch::SemiExpanded => usvg::fontdb::Stretch::SemiExpanded,
+            usvg::FontStretch::Expanded => usvg::fontdb::Stretch::Expanded,
+            usvg::FontStretch::ExtraExpanded => usvg::fontdb::Stretch::ExtraExpanded,
+            usvg::FontStretch::UltraExpanded => usvg::fontdb::Stretch::UltraExpanded,
+        };
+        let style = match font.style() {
+            usvg::FontStyle::Normal => usvg::fontdb::Style::Normal,
+            usvg::FontStyle::Italic => usvg::fontdb::Style::Italic,
+            usvg::FontStyle::Oblique => usvg::fontdb::Style::Oblique,
+        };
+        let id = fontdb.query(&usvg::fontdb::Query {
+            families: &name_list,
+            weight: usvg::fontdb::Weight(font.weight()),
+            stretch,
+            style,
+        });
+        if let Ok(mut cache) = select_cache.lock() {
+            cache.insert(cache_key, id);
+        }
+        id
+    });
+
+    let select_fallback: usvg::FallbackSelectionFn<'static> =
+        Box::new(move |c, exclude_fonts, fontdb| {
+            let base_face = exclude_fonts.first().and_then(|&id| fontdb.face(id));
+            let style_bucket = base_face.map_or(0u8, |face| {
+                let bold = u8::from(face.weight.0 >= 600);
+                let italic = u8::from(face.style != usvg::fontdb::Style::Normal);
+                (bold << 1) | italic
+            });
+            let cache = SYSTEM_FALLBACK_CACHE.get_or_init(Default::default);
+            if let Ok(guard) = cache.read() {
+                if let Some(&cached) = guard.get(&(c, style_bucket)) {
+                    match cached {
+                        Some(id) if !exclude_fonts.contains(&id) && fontdb.face(id).is_some() => {
+                            return Some(id);
+                        }
+                        None => {}
+                        _ => {}
+                    }
+                }
+            }
+
+            if let Some(ordered) = SYSTEM_FALLBACK_FACES.get() {
+                for &id in ordered {
+                    if exclude_fonts.contains(&id) {
+                        continue;
+                    }
+                    let Some(face) = fontdb.face(id) else {
+                        continue;
+                    };
+                    if let Some(base) = base_face {
+                        if base.style != face.style
+                            && base.weight != face.weight
+                            && base.stretch != face.stretch
+                        {
+                            continue;
+                        }
+                    }
+                    if font_face_has_char(fontdb, id, c) {
+                        if let Ok(mut guard) = cache.write() {
+                            if guard.len() > 8192 {
+                                guard.clear();
+                            }
+                            guard.insert((c, style_bucket), Some(id));
+                        }
+                        return Some(id);
+                    }
+                }
+            }
+
+            // Fallback to scanning any non-system faces (e.g. embedded fonts when system has no fonts).
+            for face in fontdb.faces() {
+                if exclude_fonts.contains(&face.id) {
+                    continue;
+                }
+                if font_face_has_char(fontdb, face.id, c) {
+                    return Some(face.id);
+                }
+            }
+            None
+        });
+
+    usvg::FontResolver {
+        select_font,
+        select_fallback,
+    }
 }
 
 fn set_fallback_font_family(fontdb: &mut usvg::fontdb::Database) {
@@ -4128,6 +4431,7 @@ struct SvgRenderResources<'a> {
     prefer_image_substitution: bool,
     // PDF export uses the print path; public SVG/PNG keep logical text nodes.
     pdf_semantics: bool,
+    include_hidden_text: bool,
 }
 
 struct SvgClipGroup {
@@ -16962,6 +17266,30 @@ impl OfdDocument {
         embed_fonts: bool,
         pdf_semantics: bool,
     ) -> Result<String, OfdError> {
+        self.page_svg_for_output_with_tokens(
+            index,
+            options,
+            for_print,
+            nested_seal_depth,
+            embed_fonts,
+            pdf_semantics,
+            None,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn page_svg_for_output_with_tokens(
+        &self,
+        index: usize,
+        options: RenderOptions,
+        for_print: bool,
+        nested_seal_depth: usize,
+        embed_fonts: bool,
+        pdf_semantics: bool,
+        raster_font_tokens: Option<&HashMap<String, String>>,
+        include_hidden_text: bool,
+    ) -> Result<String, OfdError> {
         let pages = self.pages()?;
         let page = pages.get(index).ok_or(OfdError::PageIndex {
             index,
@@ -16980,7 +17308,7 @@ impl OfdDocument {
         let mut svg = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}mm\" height=\"{height}mm\" viewBox=\"{x} {y} {width} {height}\">"
         );
-        let font_families = if embed_fonts {
+        let owned_families = if embed_fonts {
             let (faces, families) = self.svg_embedded_font_faces(index)?;
             if !faces.is_empty() {
                 svg.push_str(&format!(
@@ -16992,6 +17320,7 @@ impl OfdDocument {
         } else {
             None
         };
+        let font_families = owned_families.as_ref().or(raster_font_tokens);
         if let Some([ax, ay, aw, ah]) = page.application_box {
             if aw <= 0.0 || ah <= 0.0 {
                 return Err(OfdError::Invalid(format!(
@@ -17018,9 +17347,10 @@ impl OfdDocument {
             draw_params: &page_draw_params,
             colors: &page_colors,
             media: None,
-            embedded_font_families: font_families.as_ref(),
+            embedded_font_families: font_families,
             prefer_image_substitution: options.prefer_image_substitution,
             pdf_semantics,
+            include_hidden_text,
         };
         for layer_info in self.page_layers(index)? {
             let source_path = &layer_info.source_path;
@@ -17041,9 +17371,10 @@ impl OfdDocument {
                 draw_params: &draw_params,
                 colors: &colors,
                 media: None,
-                embedded_font_families: font_families.as_ref(),
+                embedded_font_families: font_families,
                 prefer_image_substitution: options.prefer_image_substitution,
                 pdf_semantics,
+                include_hidden_text,
             };
             let parsed = parse_xml(source_path, self.required_entry(source_path)?)?;
             let layer = parsed
@@ -17323,8 +17654,31 @@ impl OfdDocument {
                 "render DPI must be between 1 and 1200".into(),
             ));
         }
-        let svg = self.page_svg_for_output(index, options, false, nested_seal_depth, false)?;
-        self.render_page_svg(index, dpi, &svg, white_background)
+        let source_fonts = self.fonts_for_page_sources(index)?;
+        let (embedded_paths, tokens) = build_raster_embedded_font_tokens(&source_fonts);
+        let svg = self.page_svg_for_output_with_tokens(
+            index,
+            options,
+            false,
+            nested_seal_depth,
+            false,
+            false,
+            (!tokens.is_empty()).then_some(&tokens),
+            false,
+        )?;
+        let mut embedded_fonts = Vec::with_capacity(embedded_paths.len());
+        for path in &embedded_paths {
+            embedded_fonts.push(self.required_entry(path)?);
+        }
+        self.render_page_svg_with_fonts(
+            dpi,
+            &svg,
+            &embedded_fonts,
+            None,
+            white_background,
+            None,
+            None,
+        )
     }
 
     fn render_page_svg(
@@ -17340,51 +17694,76 @@ impl OfdDocument {
                 embedded_fonts.push(self.required_entry(&path)?);
             }
         }
-        self.render_page_svg_with_fonts(dpi, svg, &embedded_fonts, white_background, None)
+        self.render_page_svg_with_fonts(
+            dpi,
+            svg,
+            &embedded_fonts,
+            None,
+            white_background,
+            None,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_page_svg_with_fonts(
         &self,
         dpi: f64,
         svg: &str,
         embedded_fonts: &[&[u8]],
+        cached_fontdb: Option<&CachedRenderFontDb>,
         white_background: bool,
         profile: Option<&Mutex<RenderTimings>>,
+        local_profile: Option<&mut RenderTimings>,
     ) -> Result<tiny_skia::Pixmap, OfdError> {
-        let start = || profile.map(|_| std::time::Instant::now());
+        let track = profile.is_some() || local_profile.is_some();
+        let start = || track.then(std::time::Instant::now);
         let elapsed = |t: Option<std::time::Instant>| t.map(|t| t.elapsed()).unwrap_or_default();
         let mut clone_time = std::time::Duration::ZERO;
         let mut load_time = std::time::Duration::ZERO;
         let mut tree_time = std::time::Duration::ZERO;
-        let mut input_bytes = svg.len();
-        for data in embedded_fonts {
-            input_bytes = input_bytes.saturating_add(data.len());
-        }
+
+        let (input_bytes, embedded_hash) = match cached_fontdb {
+            Some(cached) => (
+                svg.len().saturating_add(cached.embedded_bytes),
+                cached.embedded_hash,
+            ),
+            None => {
+                let mut bytes = svg.len();
+                for data in embedded_fonts {
+                    bytes = bytes.saturating_add(data.len());
+                }
+                (bytes, hash_embedded_fonts(embedded_fonts))
+            }
+        };
         let key = (input_bytes <= RENDER_TREE_CACHE_INPUT_BYTES)
-            .then(|| render_tree_key(svg, dpi as f32, embedded_fonts));
+            .then(|| render_tree_key_with_font_hash(svg, embedded_hash));
         let (tree, cache_miss) = if let Some(cached) = key.and_then(cached_render_tree) {
             (cached, false)
         } else {
-            let mut options = usvg::Options {
-                dpi: dpi as f32,
-                fontdb: system_fonts(),
+            let owned_fontdb;
+            let (fontdb, embedded_ids) = match cached_fontdb {
+                Some(cached) => (
+                    Arc::clone(&cached.fontdb),
+                    Arc::clone(&cached.embedded_ids),
+                ),
+                None => {
+                    let (built, c_time, l_time) = build_cached_render_fontdb(embedded_fonts);
+                    clone_time = c_time;
+                    load_time = l_time;
+                    owned_fontdb = built;
+                    (
+                        Arc::clone(&owned_fontdb.fontdb),
+                        Arc::clone(&owned_fontdb.embedded_ids),
+                    )
+                }
+            };
+            let options = usvg::Options {
+                dpi: RENDER_TREE_REF_DPI as f32,
+                fontdb,
+                font_resolver: build_fast_font_resolver(embedded_ids),
                 ..usvg::Options::default()
             };
-            if !embedded_fonts.is_empty() {
-                let t = start();
-                let db = options.fontdb_mut();
-                clone_time = elapsed(t);
-                let t = start();
-                for data in embedded_fonts {
-                    db.load_font_data(data.to_vec());
-                }
-                load_time = elapsed(t);
-            }
-            if !embedded_fonts.is_empty()
-                && SYSTEM_FONTS.get().is_some_and(|fonts| fonts.is_empty())
-            {
-                set_fallback_font_family(options.fontdb_mut());
-            }
             let t = start();
             let tree = Arc::new(usvg::Tree::from_str(svg, &options).map_err(|error| {
                 OfdError::Invalid(format!("cannot parse rendered SVG: {error}"))
@@ -17392,43 +17771,61 @@ impl OfdDocument {
             tree_time = elapsed(t);
             (tree, true)
         };
-        let size = tree.size().to_int_size();
-        let pixels = u64::from(size.width()) * u64::from(size.height());
+        let tree_size = tree.size();
+        let target_w = ((f64::from(tree_size.width()) * dpi / RENDER_TREE_REF_DPI)
+            .round()
+            .max(1.0)) as u32;
+        let target_h = ((f64::from(tree_size.height()) * dpi / RENDER_TREE_REF_DPI)
+            .round()
+            .max(1.0)) as u32;
+        let pixels = u64::from(target_w) * u64::from(target_h);
         if pixels == 0 || pixels > 64_000_000 {
             return Err(OfdError::Limit(format!(
                 "rendered page requires {pixels} pixels (maximum 64000000)"
             )));
         }
-        if cache_miss && pixels <= RENDER_TREE_CACHE_PIXELS {
+        let tree_pixels = u64::from(tree_size.width().round().max(1.0) as u32)
+            * u64::from(tree_size.height().round().max(1.0) as u32);
+        if cache_miss && tree_pixels <= RENDER_TREE_CACHE_PIXELS {
             if let Some(key) = key {
                 cache_render_tree(key, Arc::clone(&tree));
             }
         }
-        let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height())
+        let mut pixmap = tiny_skia::Pixmap::new(target_w, target_h)
             .ok_or_else(|| OfdError::Limit("cannot allocate page pixmap".into()))?;
         if white_background {
             pixmap.fill(tiny_skia::Color::WHITE);
         }
+        let sx = target_w as f32 / tree_size.width();
+        let sy = target_h as f32 / tree_size.height();
         let t = start();
         resvg::render(
             &tree,
-            tiny_skia::Transform::identity(),
+            tiny_skia::Transform::from_scale(sx, sy),
             &mut pixmap.as_mut(),
         );
-        if let Some(profile) = profile {
+        if track {
             let raster_time = elapsed(t);
-            let mut total = profile.lock().unwrap();
-            if key.is_none() {
-                total.bypasses += 1;
-            } else if cache_miss {
-                total.misses += 1;
-            } else {
-                total.hits += 1;
+            let record = |total: &mut RenderTimings| {
+                if key.is_none() {
+                    total.bypasses += 1;
+                } else if cache_miss {
+                    total.misses += 1;
+                } else {
+                    total.hits += 1;
+                }
+                total.svg_bytes = total.svg_bytes.saturating_add(svg.len());
+                total.fontdb_clone += clone_time;
+                total.embedded_fonts += load_time;
+                total.parse_tree += tree_time;
+                total.rasterize += raster_time;
+            };
+            if let Some(profile) = profile {
+                record(&mut profile.lock().unwrap());
             }
-            total.fontdb_clone += clone_time;
-            total.embedded_fonts += load_time;
-            total.parse_tree += tree_time;
-            total.rasterize += raster_time;
+            if let Some(local) = local_profile {
+                record(local);
+            }
         }
         Ok(pixmap)
     }
@@ -18595,8 +18992,15 @@ impl OfdDocument {
                         .and_then(|families| families.get(path))
                 })
             });
-            // 内嵌字体自带所需字形；只有引用系统字体时才列出替代字体
+            // 内嵌字体自带所需字形；光栅路径用精确 token 绑定该内嵌字体并保留同类回退链
             let family = &match embedded_family {
+                Some(family) if family.starts_with("ofd-emb-") => {
+                    let fallback = font_fallback::svg_font_family_list(
+                        font.map_or("sans-serif", |font| font.font_name.as_str()),
+                        &declared_font_names(font),
+                    );
+                    format!("'{family}', {fallback}")
+                }
                 Some(family) => family.clone(),
                 None => font_fallback::svg_font_family_list(
                     font.map_or("sans-serif", |font| font.font_name.as_str()),
@@ -18670,6 +19074,7 @@ impl OfdDocument {
             )?;
             let hidden_semantics = resources.pdf_semantics && fill == "none" && stroke == "none";
             let semantic_group = glyph_paths.is_some() || hidden_semantics;
+            let emit_text = resources.include_hidden_text || !semantic_group;
             let style = if hidden_semantics {
                 style.replace("fill=\"none\"", "fill=\"black\"").replace(
                     &format!("fill-opacity=\"{fill_opacity}\""),
@@ -18678,51 +19083,61 @@ impl OfdDocument {
             } else {
                 style
             };
-            if semantic_group {
-                svg.push_str("<g opacity=\"0\">");
-            }
-            for (code_index, code) in object
-                .children()
-                .filter(|node| is_ofd_element(*node, "TextCode"))
-                .enumerate()
-            {
-                let content = decode_text_code(element_text(code).as_ref())?;
-                if let Some(semantic) = glyph_paths
-                    .as_ref()
-                    .and_then(|paths| paths.semantics.get(&code_index))
+            if emit_text {
+                if semantic_group {
+                    svg.push_str("<g opacity=\"0\">");
+                }
+                for (code_index, code) in object
+                    .children()
+                    .filter(|node| is_ofd_element(*node, "TextCode"))
+                    .enumerate()
                 {
-                    svg.push_str(&semantic.svg(&style, h_scale, direction)?);
-                    continue;
-                }
-                if glyph_paths.is_some() {
-                    let code_x = text_code_coordinate(code, "X", 0.0)?;
-                    let code_y = text_code_coordinate(code, "Y", size)?;
-                    svg.push_str(&format!(
-                        "<text x=\"{code_x}\" y=\"{code_y}\" {style}>{}</text>",
-                        escape_svg_text(&content)
-                    ));
-                    continue;
-                }
-                let (code_x, code_y) = svg_text_positions(code, size)?;
-                if direction == 0 && h_scale == 1.0 {
-                    svg.push_str(&format!(
-                        "<text x=\"{code_x}\" y=\"{code_y}\" {style}>{}</text>",
-                        escape_svg_text(&content)
-                    ));
-                } else if content.chars().count() > 1 {
-                    for ((ch, glyph_x), glyph_y) in content
-                        .chars()
-                        .zip(code_x.split_whitespace())
-                        .zip(code_y.split_whitespace())
+                    let content = decode_text_code(element_text(code).as_ref())?;
+                    if let Some(semantic) = glyph_paths
+                        .as_ref()
+                        .and_then(|paths| paths.semantics.get(&code_index))
                     {
-                        svg.push_str(&format!("<text transform=\"translate({glyph_x} {glyph_y}) rotate({direction}) scale({h_scale} 1)\" x=\"0\" y=\"0\" {style}>{}</text>", escape_svg_text(&ch.to_string())));
+                        svg.push_str(&semantic.svg(&style, h_scale, direction)?);
+                        continue;
                     }
-                } else {
-                    svg.push_str(&format!("<text transform=\"translate({code_x} {code_y}) rotate({direction}) scale({h_scale} 1)\" x=\"0\" y=\"0\" {style}>{}</text>", escape_svg_text(&content)));
+                    if glyph_paths.is_some() {
+                        let code_x = text_code_coordinate(code, "X", 0.0)?;
+                        let code_y = text_code_coordinate(code, "Y", size)?;
+                        svg.push_str(&format!(
+                            "<text x=\"{code_x}\" y=\"{code_y}\" {style}>{}</text>",
+                            escape_svg_text(&content)
+                        ));
+                        continue;
+                    }
+                    let (code_x, code_y) = svg_text_positions(code, size)?;
+                    if direction == 0 && h_scale == 1.0 {
+                        svg.push_str(&format!(
+                            "<text x=\"{code_x}\" y=\"{code_y}\" {style}>{}</text>",
+                            escape_svg_text(&content)
+                        ));
+                    } else if content.chars().count() > 1 {
+                        let first_x = code_x.split_whitespace().next().unwrap_or("0");
+                        let first_y = code_y.split_whitespace().next().unwrap_or("0");
+                        let mut x_iter = code_x.split_whitespace();
+                        let mut y_iter = code_y.split_whitespace();
+                        let mut last_x = first_x;
+                        let mut last_y = first_y;
+                        for ch in content.chars() {
+                            if let Some(vx) = x_iter.next() {
+                                last_x = vx;
+                            }
+                            if let Some(vy) = y_iter.next() {
+                                last_y = vy;
+                            }
+                            svg.push_str(&format!("<text transform=\"translate({last_x} {last_y}) rotate({direction}) scale({h_scale} 1)\" x=\"0\" y=\"0\" {style}>{}</text>", escape_svg_text(&ch.to_string())));
+                        }
+                    } else {
+                        svg.push_str(&format!("<text transform=\"translate({code_x} {code_y}) rotate({direction}) scale({h_scale} 1)\" x=\"0\" y=\"0\" {style}>{}</text>", escape_svg_text(&content)));
+                    }
                 }
-            }
-            if semantic_group {
-                svg.push_str("</g>");
+                if semantic_group {
+                    svg.push_str("</g>");
+                }
             }
             if let Some(paths) = glyph_paths {
                 svg.push_str(&paths.paths);
@@ -32031,16 +32446,27 @@ fn svg_text_positions(code: Node<'_, '_>, size: f64) -> Result<(String, String),
     let delta_y = expand_text_deltas(code.attribute("DeltaY"), moves)?;
     let mut xs = x.to_string();
     let mut ys = y.to_string();
-    for index in 0..moves {
-        x += delta_x.as_ref().map_or(0.0, |values| values[index]);
-        y += delta_y.as_ref().map_or(0.0, |values| values[index]);
-        if !x.is_finite() || !y.is_finite() {
-            return Err(OfdError::Invalid(
-                "TextCode position exceeds numeric range".into(),
-            ));
+    if let Some(dx) = delta_x.as_ref() {
+        for &step in dx {
+            x += step;
+            if !x.is_finite() {
+                return Err(OfdError::Invalid(
+                    "TextCode position exceeds numeric range".into(),
+                ));
+            }
+            xs.push_str(&format!(" {x}"));
         }
-        xs.push_str(&format!(" {x}"));
-        ys.push_str(&format!(" {y}"));
+    }
+    if let Some(dy) = delta_y.as_ref() {
+        for &step in dy {
+            y += step;
+            if !y.is_finite() {
+                return Err(OfdError::Invalid(
+                    "TextCode position exceeds numeric range".into(),
+                ));
+            }
+            ys.push_str(&format!(" {y}"));
+        }
     }
     Ok((xs, ys))
 }
