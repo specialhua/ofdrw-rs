@@ -558,3 +558,129 @@ fn simple_image_only_page_uses_fast_raster_path_with_matching_output() {
     let mid = ((fast.height as usize / 2) * fast.width as usize + (fast.width as usize / 2)) * 4;
     assert_eq!(&fast.pixels[mid..mid + 4], &[20, 100, 220, 255]);
 }
+
+#[test]
+fn simple_image_fast_path_strictly_obeys_boundary_and_falls_back_on_slight_overflow() {
+    let make_doc = |ctm: &str| -> Arc<OfdDocument> {
+        let mut doc = OfdDocument::new();
+        doc.add_blank_page(120.0, 120.0).unwrap();
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 16, 16);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            let mut data = Vec::with_capacity(16 * 16 * 4);
+            for _ in 0..(16 * 16) {
+                data.extend_from_slice(&[220, 30, 30, 255]);
+            }
+            writer.write_image_data(&data).unwrap();
+        }
+        doc.set_entry("Doc_0/Res/red.png", png_bytes).unwrap();
+        doc.set_entry(
+            "Doc_0/DocumentRes.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Res xmlns:ofd="http://www.ofdspec.org/2016" BaseLoc="Res">
+  <ofd:MultiMedias>
+    <ofd:MultiMedia ID="5" Type="Image" Format="PNG">
+      <ofd:MediaFile>red.png</ofd:MediaFile>
+    </ofd:MultiMedia>
+  </ofd:MultiMedias>
+</ofd:Res>"#
+                .to_vec(),
+        )
+        .unwrap();
+        let doc_xml = std::str::from_utf8(doc.entry("Doc_0/Document.xml").unwrap().unwrap())
+            .unwrap()
+            .replace(
+                "</ofd:CommonData>",
+                "<ofd:DocumentRes>DocumentRes.xml</ofd:DocumentRes></ofd:CommonData>",
+            );
+        doc.set_entry("Doc_0/Document.xml", doc_xml.into_bytes())
+            .unwrap();
+        let page_path = doc.pages().unwrap()[0].path.clone();
+        let page_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Area><ofd:PhysicalBox>0 0 120 120</ofd:PhysicalBox></ofd:Area>
+  <ofd:Content>
+    <ofd:Layer ID="10" Type="Body">
+      <ofd:ImageObject ID="11" Boundary="10 10 100 100" CTM="{ctm}" ResourceID="5"/>
+    </ofd:Layer>
+  </ofd:Content>
+</ofd:Page>"#
+        );
+        doc.set_entry(&page_path, page_xml.into_bytes()).unwrap();
+        Arc::new(doc)
+    };
+
+    let pixel = |img: &ofdrw::PageRgba, x: usize, y: usize| -> [u8; 4] {
+        let i = (y * img.width as usize + x) * 4;
+        [
+            img.pixels[i],
+            img.pixels[i + 1],
+            img.pixels[i + 2],
+            img.pixels[i + 3],
+        ]
+    };
+
+    // At 254 DPI (10 px/mm), Boundary="10 10 100 100" maps to [100..1100, 100..1100].
+    let dpi = 254.0;
+
+    // 1. Slight overflow on each of the four edges (0.45 mm = 4.5 px, previously bypassed 0.5 mm).
+    let overflow_cases = [
+        ("right", "100 0 0 100 0.45 0", (1102, 600), (1095, 600)),
+        ("left", "100 0 0 100 -0.45 0", (97, 600), (105, 600)),
+        ("bottom", "100 0 0 100 0 0.45", (600, 1102), (600, 1095)),
+        ("top", "100 0 0 100 0 -0.45", (600, 97), (600, 105)),
+    ];
+    for (edge, ctm, outside_px, inside_px) in overflow_cases {
+        let doc = make_doc(ctm);
+        let session = OfdRenderSession::new(Arc::clone(&doc)).unwrap();
+        let (actual, timings) = session.page_rgba_profiled(0, dpi).unwrap();
+        let expected = doc.page_rgba(0, dpi).unwrap();
+        assert_eq!(
+            timings.fast_image_hits, 0,
+            "{edge} overflow must fall back to SVG path"
+        );
+        assert_eq!(
+            pixel(&actual, outside_px.0, outside_px.1),
+            [255, 255, 255, 255],
+            "{edge} overflow leaked outside Boundary"
+        );
+        assert_eq!(
+            pixel(&actual, inside_px.0, inside_px.1),
+            [220, 30, 30, 255],
+            "{edge} inside Boundary should remain red"
+        );
+        assert_eq!(
+            actual.pixels, expected.pixels,
+            "{edge} overflow must match reference SVG render"
+        );
+    }
+
+    // 2. Strictly inside Boundary (offset + smaller size): stays on fast path and stays clipped.
+    {
+        let doc = make_doc("80 0 0 80 10 10");
+        let session = OfdRenderSession::new(Arc::clone(&doc)).unwrap();
+        let (actual, timings) = session.page_rgba_profiled(0, dpi).unwrap();
+        assert_eq!(timings.fast_image_hits, 1);
+        assert_eq!(pixel(&actual, 150, 600), [255, 255, 255, 255]);
+        assert_eq!(pixel(&actual, 600, 600), [220, 30, 30, 255]);
+        assert_eq!(pixel(&actual, 1050, 600), [255, 255, 255, 255]);
+    }
+
+    // 3. Normal exact-fit scanned page: stays on fast path with clean white border outside Boundary.
+    {
+        let doc = make_doc("100 0 0 100 0 0");
+        let session = OfdRenderSession::new(Arc::clone(&doc)).unwrap();
+        let (actual, timings) = session.page_rgba_profiled(0, dpi).unwrap();
+        assert_eq!(timings.fast_image_hits, 1);
+        assert_eq!(pixel(&actual, 99, 600), [255, 255, 255, 255]);
+        assert_eq!(pixel(&actual, 100, 600), [220, 30, 30, 255]);
+        assert_eq!(pixel(&actual, 1099, 600), [220, 30, 30, 255]);
+        assert_eq!(pixel(&actual, 1100, 600), [255, 255, 255, 255]);
+        assert_eq!(pixel(&actual, 600, 99), [255, 255, 255, 255]);
+        assert_eq!(pixel(&actual, 600, 1100), [255, 255, 255, 255]);
+    }
+}

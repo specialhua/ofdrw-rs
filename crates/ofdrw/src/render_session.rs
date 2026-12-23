@@ -423,6 +423,10 @@ impl OfdRenderSession {
             dst_y: i64,
             dst_w: u32,
             dst_h: u32,
+            clip_x0: i64,
+            clip_y0: i64,
+            clip_x1: i64,
+            clip_y1: i64,
             nearest: bool,
         }
 
@@ -491,8 +495,8 @@ impl OfdRenderSession {
                 if bw <= 0.0 || bh <= 0.0 {
                     return Ok(None);
                 }
-                let (ix, iy, iw, ih) = match obj.attribute("CTM") {
-                    None => (bx, by, 1.0, 1.0),
+                let (tx, ty, iw, ih) = match obj.attribute("CTM") {
+                    None => (0.0, 0.0, 1.0, 1.0),
                     Some(raw) => {
                         let vals: Vec<f64> = raw
                             .split_whitespace()
@@ -507,17 +511,21 @@ impl OfdRenderSession {
                         {
                             return Ok(None);
                         }
-                        (bx + vals[4], by + vals[5], vals[0], vals[3])
+                        (vals[4], vals[5], vals[0], vals[3])
                     }
                 };
-                // Only take the fast path when the image rect does not require boundary clipping.
-                if ix < bx - 0.5
-                    || iy < by - 0.5
-                    || ix + iw > bx + bw + 0.5
-                    || iy + ih > by + bh + 0.5
+                // Strictly enforce object Boundary: any overflow beyond floating-point noise
+                // must fall back to the SVG path for exact sub-pixel clipPath handling.
+                const BOUNDARY_EPS_MM: f64 = 1e-6;
+                if tx < -BOUNDARY_EPS_MM
+                    || ty < -BOUNDARY_EPS_MM
+                    || tx + iw > bw + BOUNDARY_EPS_MM
+                    || ty + ih > bh + BOUNDARY_EPS_MM
                 {
                     return Ok(None);
                 }
+                let ix = bx + tx;
+                let iy = by + ty;
                 let nearest = match obj.attribute("Interpolate") {
                     Some(v) if v.eq_ignore_ascii_case("false") => true,
                     Some(v) if v.eq_ignore_ascii_case("true") => false,
@@ -526,8 +534,14 @@ impl OfdRenderSession {
                 };
                 let dst_x = ((ix - px) * scale_x).round() as i64;
                 let dst_y = ((iy - py) * scale_y).round() as i64;
-                let dst_w = (iw * scale_x).round().max(1.0) as u32;
-                let dst_h = (ih * scale_y).round().max(1.0) as u32;
+                let dst_x1 = ((ix + iw - px) * scale_x).round() as i64;
+                let dst_y1 = ((iy + ih - py) * scale_y).round() as i64;
+                let dst_w = (dst_x1 - dst_x).max(1) as u32;
+                let dst_h = (dst_y1 - dst_y).max(1) as u32;
+                let clip_x0 = ((bx - px) * scale_x).round() as i64;
+                let clip_y0 = ((by - py) * scale_y).round() as i64;
+                let clip_x1 = ((bx + bw - px) * scale_x).round() as i64;
+                let clip_y1 = ((by + bh - py) * scale_y).round() as i64;
                 draws.push(SimpleImageDraw {
                     media_path: media_path.clone(),
                     format: format.clone(),
@@ -535,6 +549,10 @@ impl OfdRenderSession {
                     dst_y,
                     dst_w,
                     dst_h,
+                    clip_x0,
+                    clip_y0,
+                    clip_x1,
+                    clip_y1,
                     nearest,
                 });
             }
@@ -569,10 +587,16 @@ impl OfdRenderSession {
             let sh = resized.height() as usize;
             let tw = target_w as usize;
             let th = target_h as usize;
-            let y0 = draw.dst_y.max(0) as usize;
-            let x0 = draw.dst_x.max(0) as usize;
-            let y_end = (draw.dst_y + sh as i64).min(th as i64).max(0) as usize;
-            let x_end = (draw.dst_x + sw as i64).min(tw as i64).max(0) as usize;
+            let y0 = draw.dst_y.max(draw.clip_y0).max(0) as usize;
+            let x0 = draw.dst_x.max(draw.clip_x0).max(0) as usize;
+            let y_end = (draw.dst_y + sh as i64)
+                .min(draw.clip_y1)
+                .min(th as i64)
+                .max(0) as usize;
+            let x_end = (draw.dst_x + sw as i64)
+                .min(draw.clip_x1)
+                .min(tw as i64)
+                .max(0) as usize;
             for y in y0..y_end {
                 let sy = (y as i64 - draw.dst_y) as usize;
                 for x in x0..x_end {
